@@ -756,34 +756,64 @@ The model totals **2.38B parameters / 4.54 GB** at float16:
 
 1. **Refactor `MlxEchoDiT` to use `mlx.nn.Module`**
 
-   The current implementation stores weights in a flat `state` dict and performs manual matmuls. `mlx.nn.quantize()` requires an `mlx.nn.Module` tree. Two approaches:
+   The current implementation stores weights in a flat `state` dict and performs manual matmuls. `mlx.nn.quantize()` requires an `mlx.nn.Module` tree with `nn.Linear` leaf modules. The refactor should be **minimally invasive:**
 
-   - **Option A (recommended):** Wrap the existing state dict in thin `mlx.nn.Module` subclasses that delegate to the current forward logic. Only the weight-holding modules (`Linear` wrappers around `wq`, `wk`, `wv`, `wo`, `w1`, `w2`, `w3`, `gate`, etc.) need to be real `nn.Module` instances. The forward path stays unchanged.
-   - **Option B:** Full rewrite to idiomatic `nn.Module`. More work, higher risk of regressions.
+   - Convert all weight-holding projections (`wq`, `wk`, `wv`, `wo`, `w1`, `w2`, `w3`, `gate`, `wk_text`, `wv_text`, `wk_speaker`, `wv_speaker`, AdaLN `*_up`/`*_down`, `cond_module` layers) to `nn.Linear` modules.
+   - Organize into an `nn.Module` tree that mirrors the existing key hierarchy: `self.blocks[i].attention.wq`, `self.blocks[i].mlp.w1`, `self.text_encoder.blocks[j].attention.wq`, etc.
+   - Norms (`k_norm`, `q_norm`, `attention_norm`, `mlp_norm`, `out_norm`, `text_norm`, `speaker_norm`) stay as raw weight tensors or `nn.RMSNorm` — they must NOT be `nn.Linear` (they aren't linear projections).
+   - `text_embedding` becomes `nn.Embedding` (quantizable but excluded by predicate).
+   - The forward logic stays unchanged — just replace `self.t("key") @ x` with `self.module(x)`.
+   - Do NOT do a full architectural rewrite. The goal is the minimal diff that enables `nn.quantize()`.
 
-   Whichever approach: **the float16 unquantized code path must produce bit-identical output before and after refactoring.** Verify with the existing parity tests.
+   **Parity gate:** The float16 unquantized code path must produce bit-identical output before and after refactoring. Verify with the existing parity tests (all 137 must pass).
 
 2. **Implement selective quantization in `EchoTTS.from_pretrained()`**
 
+   Use `mlx.nn.quantize()` with `class_predicate` for selective quantization:
+
    ```python
+   # Modules to EXCLUDE from quantization (small, precision-sensitive, or non-linear)
+   _QUANTIZE_SKIP = {
+       "in_proj", "out_proj",                    # Small I/O projections
+       "out_norm", "text_norm", "speaker_norm",  # Normalization layers
+       "text_embedding",                         # Embedding table
+       "k_norm", "q_norm",                       # Per-head RMSNorm
+       "attention_norm", "mlp_norm",             # Encoder block norms
+   }
+
+   # AdaLN down-projections are low-rank bottlenecks — quantizing these
+   # disproportionately affects conditioning quality. Skip them.
+   _QUANTIZE_SKIP_SUFFIXES = {"_down"}
+
+   def _quantize_predicate(path: str, module: nn.Module) -> bool:
+       parts = path.split(".")
+       if any(s in parts for s in _QUANTIZE_SKIP):
+           return False
+       if any(parts[-1].endswith(suffix) for suffix in _QUANTIZE_SKIP_SUFFIXES):
+           return False
+       return isinstance(module, nn.Linear)
+
    if quantize_mode == "8bit":
-       nn.quantize(model.dit_blocks, group_size=64, bits=8)
-       nn.quantize(model.text_encoder, group_size=64, bits=8)
-       nn.quantize(model.speaker_encoder, group_size=64, bits=8)
-       nn.quantize(model.cond_module, group_size=64, bits=8)
+       nn.quantize(model, group_size=64, bits=8, class_predicate=_quantize_predicate)
    elif quantize_mode == "4bit":
-       nn.quantize(model.dit_blocks, group_size=64, bits=4)
-       nn.quantize(model.cond_module, group_size=64, bits=4)
-       # Encoders stay at 8-bit even in "4bit" mode (smaller models, less tolerance)
-       nn.quantize(model.text_encoder, group_size=64, bits=8)
-       nn.quantize(model.speaker_encoder, group_size=64, bits=8)
+       # DiT blocks get 4-bit; encoders get 8-bit (smaller models, less tolerance)
+       def _dit_only(path, m):
+           if not _quantize_predicate(path, m):
+               return False
+           return path.startswith("blocks.") or path.startswith("cond_module.")
+       def _encoder_only(path, m):
+           if not _quantize_predicate(path, m):
+               return False
+           return path.startswith("text_encoder.") or path.startswith("speaker_encoder.")
+       nn.quantize(model, group_size=64, bits=4, class_predicate=_dit_only)
+       nn.quantize(model, group_size=64, bits=8, class_predicate=_encoder_only)
    ```
 
    **Key constraints:**
    - Quantization is applied **after** weight loading, **before** inference.
    - `group_size=64` is the MLX default and works well for transformer weights. Test `32` and `128` as alternatives during validation.
-   - Do NOT quantize: `in_proj`, `out_proj`, `out_norm`, `speaker_norm`, `text_norm`, `text_embedding` — these are small and precision-sensitive.
-   - Do NOT quantize any DAC or PCA weights.
+   - Do NOT quantize: norms, embeddings, in/out projections, or AdaLN down-projections (low-rank bottlenecks — quantizing these disproportionately affects conditioning).
+   - Do NOT quantize any DAC or PCA weights (they live in separate `nn.Module` trees that are never passed to `nn.quantize`).
 
 3. **Save/load quantized weights**
 
@@ -839,7 +869,17 @@ Quantized inference must be deterministic (same seed → same output). Verify wi
 
 **Gate 3: Speaker cloning fidelity**
 
-Generate cloned speech at each precision using the same reference audio. Compute speaker embedding cosine similarity between float16 and quantized outputs. Threshold: > 0.85 for 8-bit, > 0.75 for 4-bit.
+Generate cloned speech at each precision using the same reference audio. Compute speaker similarity using [Resemblyzer](https://github.com/resemble-ai/Resemblyzer) (`pip install resemblyzer`), which provides a pretrained speaker encoder that produces 256-dim speaker embeddings:
+
+```python
+from resemblyzer import VoiceEncoder, preprocess_wav
+encoder = VoiceEncoder()
+embed_ref = encoder.embed_utterance(preprocess_wav(ref_audio, source_sr=44100))
+embed_quant = encoder.embed_utterance(preprocess_wav(quant_audio, source_sr=44100))
+similarity = float(np.dot(embed_ref, embed_quant))
+```
+
+Threshold: > 0.85 for 8-bit, > 0.75 for 4-bit. If Resemblyzer is unavailable, fall back to spectral envelope correlation (MFCC cosine similarity across frames) as a proxy.
 
 #### Expected Results
 
@@ -870,9 +910,11 @@ Generate cloned speech at each precision using the same reference audio. Compute
 |---|---|---|
 | `nn.Module` refactor breaks parity | Medium | Run full parity test suite after refactor, before quantization |
 | 4-bit quality too low for TTS | Medium | Fall back to 8-bit as minimum; 4-bit is stretch goal |
-| `mlx.nn.quantize()` doesn't support custom state dict layout | Low | Wrap in `nn.Linear` modules (Option A above) |
+| `mlx.nn.quantize()` doesn't support custom state dict layout | Low | Refactor to `nn.Linear` modules; use `class_predicate` for selective control |
 | Group size sensitivity | Low | Test 32/64/128; default to 64 |
 | Quantized speaker cloning degrades more than unconditional | Medium | Keep encoders at 8-bit even in 4-bit mode |
+| AdaLN down-projections degrade conditioning at low precision | Medium | Exclude `*_down` weights from quantization via predicate |
+| Resemblyzer unavailable or incompatible | Low | Fall back to MFCC cosine similarity proxy for Gate 3 |
 
 ---
 
