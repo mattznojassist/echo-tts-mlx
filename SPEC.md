@@ -731,6 +731,149 @@ Based on Phase 0 outcome. **Both encode and decode paths are needed** (encode fo
 4. Run benchmark suite.
 5. Publish to PyPI.
 
+### Phase 6: Quantization
+
+Implement selective weight quantization for the DiT and encoder modules to reduce memory footprint by 50–75% while preserving audio quality. DAC autoencoder and PCA state remain at full precision.
+
+> **Prerequisite:** Phase 5 complete. Benchmarks established as baseline for quality regression testing.
+
+#### Architecture & Parameter Budget
+
+The model totals **2.38B parameters / 4.54 GB** at float16:
+
+| Component | Parameters | Size (f16) | Quantizable? |
+|---|---|---|---|
+| DiT blocks (24×) | 1,774,583,808 | 3,384 MB | ✅ Yes |
+| Text encoder (4 blocks) | 293,672,960 | 560 MB | ✅ Yes (8-bit only) |
+| Speaker encoder (4 blocks) | 293,672,960 | 560 MB | ✅ Yes (8-bit only) |
+| Conditioning MLP (`cond_module`) | 17,825,792 | 34 MB | ✅ Yes |
+| In/out projections | 330,808 | 0.6 MB | ❌ No (too small) |
+| Norms + embeddings | 332,288 | 0.6 MB | ❌ No (precision-sensitive) |
+| DAC autoencoder | (separate) | ~500 MB | ❌ No (float32 only) |
+| PCA state | (separate) | ~few MB | ❌ No (float32 only) |
+
+#### Implementation Steps
+
+1. **Refactor `MlxEchoDiT` to use `mlx.nn.Module`**
+
+   The current implementation stores weights in a flat `state` dict and performs manual matmuls. `mlx.nn.quantize()` requires an `mlx.nn.Module` tree. Two approaches:
+
+   - **Option A (recommended):** Wrap the existing state dict in thin `mlx.nn.Module` subclasses that delegate to the current forward logic. Only the weight-holding modules (`Linear` wrappers around `wq`, `wk`, `wv`, `wo`, `w1`, `w2`, `w3`, `gate`, etc.) need to be real `nn.Module` instances. The forward path stays unchanged.
+   - **Option B:** Full rewrite to idiomatic `nn.Module`. More work, higher risk of regressions.
+
+   Whichever approach: **the float16 unquantized code path must produce bit-identical output before and after refactoring.** Verify with the existing parity tests.
+
+2. **Implement selective quantization in `EchoTTS.from_pretrained()`**
+
+   ```python
+   if quantize_mode == "8bit":
+       nn.quantize(model.dit_blocks, group_size=64, bits=8)
+       nn.quantize(model.text_encoder, group_size=64, bits=8)
+       nn.quantize(model.speaker_encoder, group_size=64, bits=8)
+       nn.quantize(model.cond_module, group_size=64, bits=8)
+   elif quantize_mode == "4bit":
+       nn.quantize(model.dit_blocks, group_size=64, bits=4)
+       nn.quantize(model.cond_module, group_size=64, bits=4)
+       # Encoders stay at 8-bit even in "4bit" mode (smaller models, less tolerance)
+       nn.quantize(model.text_encoder, group_size=64, bits=8)
+       nn.quantize(model.speaker_encoder, group_size=64, bits=8)
+   ```
+
+   **Key constraints:**
+   - Quantization is applied **after** weight loading, **before** inference.
+   - `group_size=64` is the MLX default and works well for transformer weights. Test `32` and `128` as alternatives during validation.
+   - Do NOT quantize: `in_proj`, `out_proj`, `out_norm`, `speaker_norm`, `text_norm`, `text_embedding` — these are small and precision-sensitive.
+   - Do NOT quantize any DAC or PCA weights.
+
+3. **Save/load quantized weights**
+
+   Add `--save-quantized` CLI flag that quantizes and saves the resulting weights so future loads skip the quantization step:
+
+   ```bash
+   echo-tts-mlx convert --quantize 8bit --save-quantized ./weights/quantized-8bit/
+   ```
+
+   The saved directory should include a `quantize_config.json` recording `bits`, `group_size`, and which modules were quantized. `from_pretrained()` auto-detects this config and loads quantized weights directly.
+
+4. **Wire up the existing CLI flag**
+
+   The `--quantize` flag already exists in `cli.py` but raises `NotImplementedError`. Replace with the actual quantization call. No CLI changes needed.
+
+5. **Update benchmarks**
+
+   Add quantized variants to the Tier 1 and Tier 3 benchmark suites:
+   - `bench_model_load_8bit`, `bench_model_load_4bit` (cold-start with quantization overhead)
+   - `bench_dit_forward_single_8bit`, `bench_dit_forward_cfg_8bit` (per-step latency)
+   - Tier 3 standard cases at 8-bit and 4-bit
+   - Memory comparison: peak and active memory at each precision level
+
+#### Quality Validation Protocol
+
+Quality validation gates must pass before quantization is considered complete.
+
+**Gate 1: Automated metrics**
+
+For each quantization mode (`8bit`, `4bit`), generate audio for 5 standardized prompts (the Tier 3 cases plus one additional long-form case) and compare against float16 baseline:
+
+| Metric | 8-bit Threshold | 4-bit Threshold |
+|---|---|---|
+| Mel-Cepstral Distortion (MCD) | < 2.0 dB | < 4.0 dB |
+| Peak amplitude ratio | 0.9–1.1 | 0.8–1.2 |
+| Duration ratio | 0.95–1.05 | 0.90–1.10 |
+| PESQ (if available) | > 3.5 | > 3.0 |
+
+MCD computation:
+```python
+import librosa
+def compute_mcd(ref_audio, test_audio, sr=44100, n_mfcc=13):
+    ref_mfcc = librosa.feature.mfcc(y=ref_audio, sr=sr, n_mfcc=n_mfcc)
+    test_mfcc = librosa.feature.mfcc(y=test_audio, sr=sr, n_mfcc=n_mfcc)
+    min_len = min(ref_mfcc.shape[1], test_mfcc.shape[1])
+    diff = ref_mfcc[:, :min_len] - test_mfcc[:, :min_len]
+    return float(np.mean(np.sqrt(np.sum(diff**2, axis=0))))
+```
+
+**Gate 2: Determinism**
+
+Quantized inference must be deterministic (same seed → same output). Verify with `np.allclose(run1, run2, atol=1e-4, rtol=1e-3)`. Note: tolerances are relaxed vs. float16 (which uses `atol=1e-5`).
+
+**Gate 3: Speaker cloning fidelity**
+
+Generate cloned speech at each precision using the same reference audio. Compute speaker embedding cosine similarity between float16 and quantized outputs. Threshold: > 0.85 for 8-bit, > 0.75 for 4-bit.
+
+#### Expected Results
+
+| Mode | DiT Size | Encoder Size | Total Model | Memory Savings | Expected RTF Change |
+|---|---|---|---|---|---|
+| float16 (baseline) | 3,384 MB | 1,120 MB | 4,541 MB | — | 1.0× |
+| 8-bit | 1,692 MB | 560 MB | 2,289 MB | **50%** | ~1.0–1.1× (neutral or slight speedup) |
+| 4-bit DiT + 8-bit enc | 846 MB | 560 MB | 1,443 MB | **68%** | ~1.1–1.3× (possible speedup from reduced memory bandwidth) |
+
+#### Test Plan
+
+| Test | What it verifies |
+|---|---|
+| `test_quantize_mode_none_unchanged` | Unquantized path produces identical output before/after refactor |
+| `test_quantize_8bit_loads_and_runs` | 8-bit model loads, generates non-silent audio, passes duration gate |
+| `test_quantize_4bit_loads_and_runs` | Same for 4-bit |
+| `test_quantize_determinism_8bit` | Two runs with same seed produce `allclose` output |
+| `test_quantize_determinism_4bit` | Same for 4-bit |
+| `test_quantize_mcd_8bit` | MCD < 2.0 dB vs float16 baseline |
+| `test_quantize_mcd_4bit` | MCD < 4.0 dB vs float16 baseline |
+| `test_quantize_save_load_roundtrip` | Save quantized weights, reload, verify identical output |
+| `test_quantize_memory_reduction` | Active memory with 8-bit < 60% of float16 |
+| `test_quantize_excludes_dac_pca` | DAC/PCA weights remain float32 after quantization |
+
+#### Risks & Mitigations
+
+| Risk | Likelihood | Mitigation |
+|---|---|---|
+| `nn.Module` refactor breaks parity | Medium | Run full parity test suite after refactor, before quantization |
+| 4-bit quality too low for TTS | Medium | Fall back to 8-bit as minimum; 4-bit is stretch goal |
+| `mlx.nn.quantize()` doesn't support custom state dict layout | Low | Wrap in `nn.Linear` modules (Option A above) |
+| Group size sensitivity | Low | Test 32/64/128; default to 64 |
+| Quantized speaker cloning degrades more than unconditional | Medium | Keep encoders at 8-bit even in 4-bit mode |
+
 ---
 
 ## 6. Quantization Strategy
@@ -1078,3 +1221,11 @@ model.save_audio(audio, "out.wav")  # Saves at 44100 Hz
 18. 🟡 Added `--weights` and `--truncation-factor` CLI flags (Section 10)
 19. 🟡 Added temporal score rescaling note as optional feature (Section 4)
 20. 🟡 Updated Phase 0 and Phase 3 for full DAC complexity (Section 5)
+
+**Review 4 (2026-03-01):** Phase 6 quantization implementation spec.
+1. 🔴 Added Phase 6: Quantization — full implementation plan with `nn.Module` refactor strategy, selective quantization rules, save/load protocol
+2. 🔴 Documented parameter budget: 2.38B params / 4.54 GB at float16, with per-component breakdown
+3. 🟠 Added quality validation protocol: MCD thresholds, determinism gates, speaker cloning fidelity checks
+4. 🟠 Added quantized benchmark extensions (Tier 1 + Tier 3 variants)
+5. 🟠 Added 10 quantization-specific tests to test plan
+6. 🟡 Documented risk matrix: `nn.Module` refactor parity, 4-bit quality risk, group size sensitivity
