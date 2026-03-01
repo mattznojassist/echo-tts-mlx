@@ -91,3 +91,11 @@ Model weights and generated audio: [CC-BY-NC-SA-4.0](https://creativecommons.org
 - [Echo-TTS](https://github.com/jordandare/echo-tts) by Jordan Darefsky
 - [Fish Speech S1-DAC](https://github.com/fishaudio/fish-speech) by Fish Audio
 - [MLX](https://github.com/ml-explore/mlx) by Apple
+
+### Built With AI
+
+This project was developed using an AI-assisted workflow:
+
+- **Spec & Validation:** Claude Opus 4.6 (high reasoning)
+- **Implementation:** GPT-5.3-Codex (high reasoning)
+- **Orchestration:** [@mznoj](https://github.com/mznoj) & [@mattznojassist](https://github.com/mattznojassist) ([OpenClaw](https://openclaw.ai))
