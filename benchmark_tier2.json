@@ -1,0 +1,146 @@
+{
+  "schema_version": 1,
+  "metadata": {
+    "implementation": "echo-tts-mlx",
+    "version": "0.1.0",
+    "backend": "mlx",
+    "device": "arm (arm64)",
+    "os": "macOS-15.7.3-arm64-arm-64bit-Mach-O",
+    "dtype": "float16",
+    "timestamp": "2026-03-01T20:44:52.169714Z",
+    "git_sha": "b873b0a",
+    "python_version": "3.14.2",
+    "mlx_version": "0.31.0",
+    "warmup_runs": 2,
+    "cooldown_s": 3.0,
+    "sample_rate": 44100,
+    "tier2_diffusion_timing_note": "Tier 2 diffusion timings use a direct model+sampler benchmark path (_diffusion_only) instead of end-to-end pipeline.generate()."
+  },
+  "tier2": {
+    "bench_breakdown_unconditional": {
+      "wall_time_s": 21.788451001048088,
+      "model_load_s": 0.0,
+      "speaker_encode_s": 0.0,
+      "text_encode_s": 0.13992049999069422,
+      "ttfb_s": 0.9850202080560848,
+      "diffusion_s": 19.859989209100604,
+      "decode_s": 1.7807926669484004,
+      "audio_duration_s": 1.5789569160997732,
+      "latent_steps_per_sec": 1.6112798281550114,
+      "realtime_factor": 0.07246760754235447,
+      "quality_ok": true,
+      "status": "PASS",
+      "peak_memory_mb": 11061.448639,
+      "active_memory_mb": 6332.56306
+    },
+    "bench_breakdown_cloned": {
+      "wall_time_s": 24.593583583831787,
+      "model_load_s": 0.0,
+      "speaker_encode_s": 2.6151908749016,
+      "text_encode_s": 0.13983420899603516,
+      "ttfb_s": 4.101154041942209,
+      "diffusion_s": 19.95665204199031,
+      "decode_s": 1.7550438329344615,
+      "audio_duration_s": 1.5789569160997732,
+      "latent_steps_per_sec": 1.6034753691485713,
+      "realtime_factor": 0.06420198629116436,
+      "quality_ok": true,
+      "status": "PASS",
+      "peak_memory_mb": 11082.257187,
+      "active_memory_mb": 6332.56306
+    },
+    "bench_ttfb": {
+      "ttfb_s": 4.004055791883729
+    },
+    "bench_scale_steps": {
+      "points": [
+        {
+          "steps": 8,
+          "diffusion_s": 4.9103305420139804
+        },
+        {
+          "steps": 16,
+          "diffusion_s": 9.82602391706314
+        },
+        {
+          "steps": 32,
+          "diffusion_s": 19.744495999999344
+        },
+        {
+          "steps": 64,
+          "diffusion_s": 39.795518875005655
+        }
+      ],
+      "scaling_exponent": 1.0062912700620255
+    },
+    "bench_scale_seq_length": {
+      "points": [
+        {
+          "seq_length": 100,
+          "diffusion_s": 11.454920958029106
+        },
+        {
+          "seq_length": 200,
+          "diffusion_s": 19.877961791935377
+        },
+        {
+          "seq_length": 400,
+          "diffusion_s": 36.77393866702914
+        },
+        {
+          "seq_length": 640,
+          "diffusion_s": 57.098705875105225
+        }
+      ],
+      "scaling_exponent": 0.8657393366687319
+    },
+    "bench_scale_speaker_length": {
+      "points": [
+        {
+          "speaker_seconds": 2,
+          "speaker_encode_s": 2.751483542029746,
+          "diffusion_s": 19.69949829194229
+        },
+        {
+          "speaker_seconds": 5,
+          "speaker_encode_s": 2.541652375017293,
+          "diffusion_s": 19.891189457965083
+        },
+        {
+          "speaker_seconds": 10,
+          "speaker_encode_s": 2.60984858404845,
+          "diffusion_s": 20.041319499956444
+        },
+        {
+          "speaker_seconds": 30,
+          "speaker_encode_s": 5.198209624970332,
+          "diffusion_s": 20.643600624985993
+        }
+      ]
+    },
+    "bench_scale_text_length": {
+      "points": [
+        {
+          "text_tokens": 10,
+          "text_encode_s": 0.051158167072571814,
+          "diffusion_s": 19.907898457953706
+        },
+        {
+          "text_tokens": 50,
+          "text_encode_s": 0.057683416991494596,
+          "diffusion_s": 20.05633604200557
+        },
+        {
+          "text_tokens": 200,
+          "text_encode_s": 0.24304620898328722,
+          "diffusion_s": 20.907972792047076
+        },
+        {
+          "text_tokens": 500,
+          "text_encode_s": 0.22888275003060699,
+          "diffusion_s": 21.539892124943435
+        }
+      ]
+    }
+  }
+}

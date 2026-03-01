@@ -444,7 +444,7 @@ def _benchmark_tier1(runtime: BenchmarkRuntime, *, warmup: int, runs: int, name_
         from echo_tts_mlx.pipeline import EchoTTS
 
         fresh = EchoTTS.from_pretrained(runtime.weights_dir, dtype=runtime.dtype)
-        tensor = fresh.model.t("input_embed.weight")
+        tensor = fresh.model.t("in_proj.weight")
         mx.eval(tensor)
         return tensor
 
