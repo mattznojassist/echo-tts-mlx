@@ -1,0 +1,57 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "echo-tts-mlx"
+version = "0.1.0"
+description = "Echo-TTS inference on Apple Silicon via MLX"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+authors = [
+    {name = "Matthew Znoj"},
+]
+keywords = ["tts", "mlx", "apple-silicon", "speech-synthesis", "diffusion"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Multimedia :: Sound/Audio :: Speech",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "mlx>=0.31.0",
+    "numpy",
+    "soundfile",
+    "soxr",
+    "huggingface_hub",
+    "safetensors",
+    "tqdm",
+]
+
+[project.optional-dependencies]
+convert = [
+    "torch>=2.0",
+]
+dev = [
+    "build",
+    "torch>=2.0",
+    "pytest",
+    "pytest-cov",
+]
+
+[project.scripts]
+echo-tts-mlx = "echo_tts_mlx.cli:main"
+echo-tts-mlx-phase0 = "echo_tts_mlx.phase0.run:main"
+echo-tts-mlx-convert = "echo_tts_mlx.conversion:main"
+
+[project.urls]
+Repository = "https://github.com/mattznojassist/echo-tts-mlx"
+
+[tool.setuptools.packages.find]
+where = ["src"]
