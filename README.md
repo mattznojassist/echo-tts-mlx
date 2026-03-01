@@ -4,7 +4,7 @@
 
 An MLX port of [Echo-TTS](https://github.com/jordandare/echo-tts) — a diffusion-based multi-speaker text-to-speech model. Generates high-quality 44.1 kHz speech from text, optionally cloning a speaker from a reference audio clip.
 
-**Status:** 🚧 In development (Phase 5 — CLI, packaging, polish)
+**Status:** ✅ Functional (v0.1.0) — Quantization not yet implemented
 
 ## Features
 
@@ -12,7 +12,8 @@ An MLX port of [Echo-TTS](https://github.com/jordandare/echo-tts) — a diffusio
 - No PyTorch dependency at runtime
 - Speaker cloning from reference audio (optional)
 - Dual classifier-free guidance (text + speaker)
-- Quantization CLI/API plumbing (`8bit`/`4bit` reserved; not implemented yet)
+- Comprehensive benchmark suite (3 tiers)
+- 92%+ test coverage on all core components (137 tests)
 - CLI and Python API
 
 ## Requirements
@@ -64,14 +65,13 @@ echo-tts-mlx generate \
 
 ```python
 from echo_tts_mlx import EchoTTS
-import mlx.core as mx
 
-model = EchoTTS.from_pretrained("./weights/converted", dtype=mx.float16, quantize="none")
+model = EchoTTS.from_pretrained("./weights/converted", dtype="float16")
 
 audio = model.generate(
     text="Hello, this is a test.",
     speaker_audio=None,  # or np.ndarray loaded from a reference clip
-    num_steps=40,
+    num_steps=32,
     cfg_scale_text=3.0,
     cfg_scale_speaker=8.0,
     seed=42,
@@ -79,6 +79,82 @@ audio = model.generate(
 
 model.save_audio(audio, "out.wav")
 ```
+
+## Benchmarks
+
+Baseline results on Mac mini (M4, 16GB, MLX 0.31.0, float16). Full results in [`BENCHMARK_RESULTS_MAC_MINI.md`](BENCHMARK_RESULTS_MAC_MINI.md).
+
+### Component Latency (Tier 1)
+
+| Component | Median |
+|---|---|
+| DiT Forward (3× CFG) | 854 ms/step |
+| DiT Forward (single) | 399 ms/step |
+| DAC Decode | 1,679 ms |
+| DAC Encode | 762 ms |
+| Model Cold Load | 48.5 s |
+
+### End-to-End Generation (Tier 3)
+
+| Case | Profile | Wall Time | Audio | RT Factor |
+|---|---|---|---|---|
+| Short unconditional | seq=100, 32 steps | 55s | 0.9s | 0.017× |
+| Short clone (5s ref) | seq=150, 32 steps | 90s | 5.5s | 0.061× |
+| Medium clone (10s ref) | seq=300, 32 steps | 114s | 13.7s | 0.119× |
+| Max length (10s ref) | seq=640, 32 steps | 169s | 18.2s | 0.107× |
+
+### Scaling Characteristics (Tier 2)
+
+- **Diffusion steps:** Scale linearly (exponent 1.006) — halving steps halves time
+- **Sequence length:** Sub-quadratic scaling (exponent 0.87)
+- **Speaker/text length:** Minimal impact on diffusion time
+- **Memory:** ~6.3 GB active, ~11 GB peak
+
+### Running Benchmarks
+
+```bash
+# Component microbenchmarks
+python -m benchmarks.run_benchmarks --tier 1 --output tier1.json
+
+# Pipeline + scaling sweeps (~2.5 hours)
+python -m benchmarks.run_benchmarks --tier 2 --output tier2.json
+
+# Cross-implementation standard cases
+python -m benchmarks.run_benchmarks --tier 3 --output tier3.json
+
+# Compare two runs
+python -m benchmarks.compare baseline.json current.json
+```
+
+## Test Coverage
+
+137 tests, all core components at 92%+ coverage:
+
+| Module | Coverage |
+|---|---|
+| `tokenizer.py` | 100% |
+| `sampler.py` | 98% |
+| `utils.py` | 98% |
+| `config.py` | 96% |
+| `model.py` | 95% |
+| `autoencoder.py` | 94% |
+| `pipeline.py` | 92% |
+| `pca.py` | 92% |
+
+```bash
+# Run tests
+pip install ".[dev]"
+pytest
+
+# Run with coverage
+pytest --cov=src/echo_tts_mlx --cov-report=term-missing
+```
+
+## Roadmap
+
+- [ ] **Quantization** — 4-bit/8-bit DiT + encoder quantization via `mlx.nn.quantize()` (CLI flag exists, implementation pending). Expected: ~50% memory reduction (4GB → 1.5–2.5GB)
+- [ ] **Performance optimization** — Fused attention kernels, step distillation, streaming DAC decode
+- [ ] **Tail pitch fix** — Investigate F0 instability in final 2s of generated audio
 
 ## License
 
