@@ -5,13 +5,14 @@ from __future__ import annotations
 from collections.abc import Callable
 import importlib
 from pathlib import Path
+import shutil
 from typing import Any
 
 import numpy as np
 
 from .autoencoder import MlxFishS1DAC
 from .config import ModelConfig, load_model_config
-from .model import MlxEchoDiT
+from .model import MlxEchoDiT, save_quantize_config
 from .pca import PCAState, load_pca_state
 from .sampler import SamplerConfig, find_flattening_point, sample_euler_cfg_independent_guidances
 from .tokenizer import tokenize
@@ -51,6 +52,7 @@ class EchoTTS:
         config: ModelConfig,
         pca_state: PCAState,
         quantize: str = "none",
+        weights_dir: Path | None = None,
     ) -> None:
         mx = _require_mlx()
         self.mx = mx
@@ -59,6 +61,7 @@ class EchoTTS:
         self.config = config
         self.pca_state = pca_state
         self.quantize = _validate_quantize_mode(quantize)
+        self.weights_dir = Path(weights_dir) if weights_dir is not None else DEFAULT_CONVERTED_WEIGHTS_DIR
 
         self._pca_components = mx.array(pca_state.pca_components, dtype=mx.float32)
         self._pca_mean = mx.array(pca_state.pca_mean, dtype=mx.float32)
@@ -73,12 +76,8 @@ class EchoTTS:
         quantize: str = "none",
     ) -> "EchoTTS":
         quantize_mode = _validate_quantize_mode(quantize)
-        if quantize_mode != "none":
-            raise NotImplementedError(
-                f"Quantization mode '{quantize_mode}' is not implemented yet. Use '--quantize none'."
-            )
         config = load_model_config(weights_dir)
-        model = MlxEchoDiT.from_pretrained(weights_dir, dtype=dtype)
+        model = MlxEchoDiT.from_pretrained(weights_dir, dtype=dtype, quantize=quantize_mode)
         autoencoder = MlxFishS1DAC.from_pretrained(weights_dir, dtype="float32")
         pca_state = load_pca_state(weights_dir)
         return cls(
@@ -87,7 +86,30 @@ class EchoTTS:
             config=config,
             pca_state=pca_state,
             quantize=quantize_mode,
+            weights_dir=Path(weights_dir),
         )
+
+    def save_quantized(self, output_dir: str | Path) -> Path:
+        out_dir = Path(output_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        mode = _validate_quantize_mode(self.model.quantize_mode)
+        if mode == "none":
+            raise ValueError("Model is not quantized; load with --quantize 8bit or --quantize 4bit first.")
+
+        # Save DiT weights in-place after quantization.
+        self.model.save_weights(out_dir / "dit_weights.safetensors")
+
+        # Preserve non-DiT artifacts from source checkpoint.
+        copy_names = ("config.json", "dac_weights.safetensors", "pca_state.safetensors", "weight_map.json")
+        for name in copy_names:
+            src = self.weights_dir / name
+            if src.exists():
+                shutil.copy2(src, out_dir / name)
+
+        qcfg = self.model.quantize_config(group_size=64)
+        save_quantize_config(out_dir, qcfg)
+        return out_dir
 
     def _to_mx_array(self, x: Any, *, dtype: Any | None = None):
         mx = self.mx

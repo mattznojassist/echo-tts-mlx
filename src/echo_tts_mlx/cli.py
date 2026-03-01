@@ -91,11 +91,6 @@ def _run_info(weights_dir: Path) -> int:
 
 
 def _run_generate(args: argparse.Namespace) -> int:
-    if args.quantize != "none":
-        raise NotImplementedError(
-            f"Quantization mode '{args.quantize}' is not implemented yet. Use '--quantize none'."
-        )
-
     if args.force_speaker and args.speaker is None:
         raise ValueError("--force-speaker requires --speaker.")
     if args.steps < 1:

@@ -35,21 +35,50 @@ def _mlx_runtime_available() -> bool:
 HAS_MLX = _mlx_runtime_available()
 
 
-def test_generate_rejects_unimplemented_quantize(capsys: pytest.CaptureFixture[str]) -> None:
+def test_generate_passes_quantize_mode_to_pipeline(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: dict[str, str] = {}
+
+    class _FakePipeline:
+        class _Cfg:
+            sample_rate = 44100
+
+        config = _Cfg()
+
+        def generate(self, **_kwargs):
+            return np.ones((44100,), dtype=np.float32) * 0.1
+
+        def save_audio(self, _audio, output_path: Path):
+            output_path.write_bytes(b"RIFF")
+            return output_path
+
+    def _fake_from_pretrained(_weights, *, dtype: str = "float16", quantize: str = "none"):
+        seen["dtype"] = dtype
+        seen["quantize"] = quantize
+        return _FakePipeline()
+
+    monkeypatch.setattr("echo_tts_mlx.cli.EchoTTS.from_pretrained", _fake_from_pretrained)
+
     rc = main(
         [
             "generate",
             "--text",
             "hello",
             "--output",
-            "tmp.wav",
+            str(tmp_path / "tmp.wav"),
             "--quantize",
             "8bit",
+            "--steps",
+            "1",
         ]
     )
-    captured = capsys.readouterr()
-    assert rc == 2
-    assert "not implemented" in captured.err.lower()
+    _ = capsys.readouterr()
+    assert rc == 0
+    assert seen["dtype"] == "float16"
+    assert seen["quantize"] == "8bit"
 
 
 def test_generate_requires_speaker_with_force_flag(capsys: pytest.CaptureFixture[str]) -> None:

@@ -14,6 +14,7 @@ from echo_tts_mlx.conversion import (
     _convert_dit,
     _normalize_components,
     _should_prune_dit_key,
+    main as conversion_main,
     convert_weights,
 )
 
@@ -153,3 +154,81 @@ def test_convert_weights_pca_only(tmp_path: Path) -> None:
     with safe_open(result["outputs"]["pca"], framework="np") as f:
         assert sorted(f.keys()) == ["latent_scale", "pca_components", "pca_mean"]
         assert f.get_tensor("pca_components").dtype == np.float32
+
+
+def test_conversion_main_save_quantized_requires_quantize(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pca_src = tmp_path / "pca_src.safetensors"
+    save_file_np(
+        {
+            "pca_components": np.ones((2, 4), dtype=np.float32),
+            "pca_mean": np.zeros((4,), dtype=np.float32),
+            "latent_scale": np.array([1.0], dtype=np.float32),
+        },
+        str(pca_src),
+    )
+
+    monkeypatch.setattr(
+        "echo_tts_mlx.conversion.convert_weights",
+        lambda **_kwargs: {"output_dir": str(tmp_path / "out"), "outputs": {}, "summary": {}},
+    )
+
+    with pytest.raises(ValueError, match="--save-quantized requires --quantize"):
+        conversion_main(
+            [
+                "--components",
+                "pca",
+                "--pca",
+                str(pca_src),
+                "--output",
+                str(tmp_path / "out"),
+                "--quantize",
+                "none",
+                "--save-quantized",
+                str(tmp_path / "quantized"),
+            ]
+        )
+
+
+def test_conversion_main_save_quantized_calls_pipeline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pca_src = tmp_path / "pca_src.safetensors"
+    save_file_np(
+        {
+            "pca_components": np.ones((2, 4), dtype=np.float32),
+            "pca_mean": np.zeros((4,), dtype=np.float32),
+            "latent_scale": np.array([1.0], dtype=np.float32),
+        },
+        str(pca_src),
+    )
+
+    seen: dict[str, str] = {}
+
+    class _FakePipe:
+        def save_quantized(self, out_dir: Path):
+            seen["out_dir"] = str(out_dir)
+            return out_dir
+
+    monkeypatch.setattr(
+        "echo_tts_mlx.conversion.convert_weights",
+        lambda **_kwargs: {"output_dir": str(tmp_path / "out"), "outputs": {}, "summary": {}},
+    )
+    monkeypatch.setattr(
+        "echo_tts_mlx.pipeline.EchoTTS.from_pretrained",
+        lambda weights_dir, dtype="float16", quantize="none": _FakePipe(),
+    )
+
+    rc = conversion_main(
+        [
+            "--components",
+            "pca",
+            "--pca",
+            str(pca_src),
+            "--output",
+            str(tmp_path / "out"),
+            "--quantize",
+            "8bit",
+            "--save-quantized",
+            str(tmp_path / "quantized"),
+        ]
+    )
+    assert rc == 0
+    assert seen["out_dir"] == str(tmp_path / "quantized")

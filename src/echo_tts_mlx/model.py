@@ -6,24 +6,123 @@ This module intentionally supports only converted Phase 1 checkpoints from
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import importlib
+import json
 import math
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 from safetensors import safe_open
+from safetensors.numpy import save_file as save_file_np
 
 from .config import ModelConfig, load_model_config, resolve_converted_paths
 
 
 NEG_INF = -1e4
+VALID_QUANTIZE_MODES = {"none", "8bit", "4bit"}
+QUANTIZE_CONFIG_FILENAME = "quantize_config.json"
+_LEGACY_QUANTIZE_CONFIG_FILENAMES = ("quantizeconfig.json",)
+
+_QUANTIZE_SKIP = {
+    "in_proj",
+    "out_proj",
+    "out_norm",
+    "text_norm",
+    "speaker_norm",
+    "text_embedding",
+    "k_norm",
+    "q_norm",
+    "attention_norm",
+    "mlp_norm",
+}
+_QUANTIZE_SKIP_SUFFIXES = {"_down"}
+
+
+@dataclass(frozen=True)
+class QuantizeConfig:
+    mode: str
+    bits: int
+    group_size: int
+    quantized_modules: list[str]
+
+
+def _normalize_quantize_mode(mode: str) -> str:
+    normalized = str(mode).strip().lower()
+    if normalized not in VALID_QUANTIZE_MODES:
+        raise ValueError(f"Invalid quantize mode '{mode}'. Expected one of: none, 8bit, 4bit.")
+    return normalized
+
+
+def _quantize_config_candidates(weights_dir: Path) -> list[Path]:
+    return [weights_dir / QUANTIZE_CONFIG_FILENAME] + [weights_dir / name for name in _LEGACY_QUANTIZE_CONFIG_FILENAMES]
+
+
+def _quantize_config_path(weights_dir: str | Path) -> Path:
+    root = Path(weights_dir)
+    for candidate in _quantize_config_candidates(root):
+        if candidate.exists():
+            return candidate
+    return root / QUANTIZE_CONFIG_FILENAME
+
+
+def detect_quantize_config(weights_dir: str | Path) -> bool:
+    return _quantize_config_path(weights_dir).exists()
+
+
+def load_quantize_config(weights_dir: str | Path) -> QuantizeConfig:
+    cfg_path = _quantize_config_path(weights_dir)
+    if not cfg_path.exists():
+        raise FileNotFoundError(f"Missing quantize config: {cfg_path}")
+
+    payload = json.loads(cfg_path.read_text())
+    required = {"mode", "bits", "group_size", "quantized_modules"}
+    if not required.issubset(payload):
+        missing = sorted(required - set(payload))
+        raise ValueError(f"Invalid quantize config: missing keys {', '.join(missing)}")
+
+    mode = _normalize_quantize_mode(str(payload["mode"]))
+    bits = int(payload["bits"])
+    group_size = int(payload["group_size"])
+    quantized_modules_raw = payload["quantized_modules"]
+    if not isinstance(quantized_modules_raw, list) or not all(isinstance(x, str) for x in quantized_modules_raw):
+        raise ValueError("Invalid quantize config: quantized_modules must be a list[str].")
+
+    return QuantizeConfig(
+        mode=mode,
+        bits=bits,
+        group_size=group_size,
+        quantized_modules=list(quantized_modules_raw),
+    )
+
+
+def save_quantize_config(weights_dir: str | Path, config: QuantizeConfig) -> Path:
+    mode = _normalize_quantize_mode(config.mode)
+    root = Path(weights_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    cfg_path = root / QUANTIZE_CONFIG_FILENAME
+    payload = {
+        "mode": mode,
+        "bits": int(config.bits),
+        "group_size": int(config.group_size),
+        "quantized_modules": list(dict.fromkeys(config.quantized_modules)),
+    }
+    cfg_path.write_text(json.dumps(payload, indent=2) + "\n")
+    return cfg_path
 
 
 def _require_mlx():
     """Lazily import MLX to keep this module import-safe on non-MLX hosts."""
     try:
         return importlib.import_module("mlx.core")
+    except ImportError as exc:  # pragma: no cover
+        raise RuntimeError("MLX is required for EchoDiT inference.") from exc
+
+
+def _require_mlx_nn():
+    try:
+        return importlib.import_module("mlx.nn")
     except ImportError as exc:  # pragma: no cover
         raise RuntimeError("MLX is required for EchoDiT inference.") from exc
 
@@ -170,36 +269,311 @@ def _merge_heads(x: Any, mx: Any) -> Any:
 class MlxEchoDiT:
     """Inference-only EchoDiT core for Phase 2."""
 
-    def __init__(self, config: ModelConfig, state: dict[str, np.ndarray], *, dtype: str = "float16") -> None:
+    def __init__(self, config: ModelConfig, *, dtype: str = "float16") -> None:
         mx = _require_mlx()
+        nn = _require_mlx_nn()
         self.mx = mx
+        self.nn = nn
         self.config = config
         self.dtype = getattr(mx, dtype)
+        self.quantize_mode = "none"
+        self._quantized_modules: dict[str, int] = {}
+        self._all_checkpoint_keys: list[str] = []
 
-        self.state: dict[str, Any] = {}
-        for key, value in state.items():
-            arr = value
-            if np.issubdtype(arr.dtype, np.floating):
-                arr = arr.astype(np.float16 if dtype == "float16" else np.float32)
-            self.state[key] = mx.array(arr)
+        self.tree = self._build_module_tree()
 
         self.head_dim = self.config.model_size // self.config.num_heads
         self.text_head_dim = self.config.text_model_size // self.config.text_num_heads
         self.speaker_head_dim = self.config.speaker_model_size // self.config.speaker_num_heads
 
     @classmethod
-    def from_pretrained(cls, weights_dir: str | Path = "weights/converted", *, dtype: str = "float16") -> "MlxEchoDiT":
+    def from_pretrained(
+        cls,
+        weights_dir: str | Path = "weights/converted",
+        *,
+        dtype: str = "float16",
+        quantize: str = "none",
+    ) -> "MlxEchoDiT":
         config_path, dit_path = resolve_converted_paths(weights_dir)
         config = load_model_config(config_path)
         if config.model_type != "echo-dit":
             raise ValueError(f"Unsupported model_type in config: {config.model_type}")
+
+        requested_mode = _normalize_quantize_mode(quantize)
+        prequantized_cfg: QuantizeConfig | None = None
+        if detect_quantize_config(weights_dir):
+            prequantized_cfg = load_quantize_config(weights_dir)
+            if requested_mode != "none" and requested_mode != prequantized_cfg.mode:
+                raise ValueError(
+                    f"Requested quantize='{requested_mode}' but checkpoint was saved as '{prequantized_cfg.mode}'."
+                )
+            requested_mode = prequantized_cfg.mode
+
+        model = cls(config=config, dtype=dtype)
+        if prequantized_cfg is not None:
+            model._load_tree_weights(dit_path)
+            model.quantize_mode = requested_mode
+            model._quantized_modules = {
+                name: (8 if requested_mode == "8bit" else (4 if name.startswith("blocks.") or name.startswith("cond_module.") else 8))
+                for name in prequantized_cfg.quantized_modules
+            }
+            return model
+
         state = _load_dit_state(dit_path, dtype_name=dtype)
-        return cls(config=config, state=state, dtype=dtype)
+        model._load_state_dict(state)
+        if requested_mode != "none":
+            model.apply_quantization(mode=requested_mode, group_size=64)
+        return model
 
     def t(self, key: str) -> Any:
-        if key not in self.state:
+        module_path, field = key.rsplit(".", 1)
+        obj = self._resolve_path(module_path)
+        if not hasattr(obj, field):
             raise KeyError(f"Missing checkpoint key: {key}")
-        return self.state[key]
+        return getattr(obj, field)
+
+    def _resolve_path(self, path: str) -> Any:
+        obj: Any = self.tree
+        if not path:
+            return obj
+        for part in path.split("."):
+            if part.isdigit():
+                obj = obj[int(part)]
+            else:
+                obj = getattr(obj, part)
+        return obj
+
+    def _build_module_tree(self) -> Any:
+        mx = self.mx
+        nn = self.nn
+        cfg = self.config
+        dtype = self.dtype
+
+        class Node(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+
+        class WeightNode(nn.Module):
+            def __init__(self, shape: tuple[int, ...]) -> None:
+                super().__init__()
+                self.weight = mx.zeros(shape, dtype=dtype)
+
+        class IdentityNode(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+
+            def __call__(self, x: Any) -> Any:
+                return x
+
+        root = Node()
+
+        root.in_proj = nn.Linear(cfg.latent_size, cfg.model_size, bias=True)
+        root.out_proj = nn.Linear(cfg.model_size, cfg.latent_size, bias=True)
+        root.out_norm = WeightNode((cfg.model_size,))
+
+        root.cond_module = [
+            nn.Linear(cfg.timestep_embed_size, cfg.model_size, bias=False),
+            IdentityNode(),
+            nn.Linear(cfg.model_size, cfg.model_size, bias=False),
+            IdentityNode(),
+            nn.Linear(cfg.model_size, cfg.model_size * 3, bias=False),
+        ]
+
+        root.blocks = []
+        for _ in range(cfg.num_layers):
+            blk = Node()
+            blk.attention = Node()
+            blk.attention.wq = nn.Linear(cfg.model_size, cfg.model_size, bias=False)
+            blk.attention.wk = nn.Linear(cfg.model_size, cfg.model_size, bias=False)
+            blk.attention.wv = nn.Linear(cfg.model_size, cfg.model_size, bias=False)
+            blk.attention.wo = nn.Linear(cfg.model_size, cfg.model_size, bias=False)
+            blk.attention.gate = nn.Linear(cfg.model_size, cfg.model_size, bias=False)
+            blk.attention.wk_text = nn.Linear(cfg.text_model_size, cfg.model_size, bias=False)
+            blk.attention.wv_text = nn.Linear(cfg.text_model_size, cfg.model_size, bias=False)
+            blk.attention.wk_speaker = nn.Linear(cfg.speaker_model_size, cfg.model_size, bias=False)
+            blk.attention.wv_speaker = nn.Linear(cfg.speaker_model_size, cfg.model_size, bias=False)
+            blk.attention.q_norm = WeightNode((cfg.num_heads, cfg.model_size // cfg.num_heads))
+            blk.attention.k_norm = WeightNode((cfg.num_heads, cfg.model_size // cfg.num_heads))
+
+            blk.mlp = Node()
+            blk.mlp.w1 = nn.Linear(cfg.model_size, cfg.intermediate_size, bias=False)
+            blk.mlp.w2 = nn.Linear(cfg.intermediate_size, cfg.model_size, bias=False)
+            blk.mlp.w3 = nn.Linear(cfg.model_size, cfg.intermediate_size, bias=False)
+
+            blk.attention_adaln = Node()
+            blk.attention_adaln.shift_down = nn.Linear(cfg.model_size, cfg.adaln_rank, bias=False)
+            blk.attention_adaln.shift_up = nn.Linear(cfg.adaln_rank, cfg.model_size, bias=True)
+            blk.attention_adaln.scale_down = nn.Linear(cfg.model_size, cfg.adaln_rank, bias=False)
+            blk.attention_adaln.scale_up = nn.Linear(cfg.adaln_rank, cfg.model_size, bias=True)
+            blk.attention_adaln.gate_down = nn.Linear(cfg.model_size, cfg.adaln_rank, bias=False)
+            blk.attention_adaln.gate_up = nn.Linear(cfg.adaln_rank, cfg.model_size, bias=True)
+
+            blk.mlp_adaln = Node()
+            blk.mlp_adaln.shift_down = nn.Linear(cfg.model_size, cfg.adaln_rank, bias=False)
+            blk.mlp_adaln.shift_up = nn.Linear(cfg.adaln_rank, cfg.model_size, bias=True)
+            blk.mlp_adaln.scale_down = nn.Linear(cfg.model_size, cfg.adaln_rank, bias=False)
+            blk.mlp_adaln.scale_up = nn.Linear(cfg.adaln_rank, cfg.model_size, bias=True)
+            blk.mlp_adaln.gate_down = nn.Linear(cfg.model_size, cfg.adaln_rank, bias=False)
+            blk.mlp_adaln.gate_up = nn.Linear(cfg.adaln_rank, cfg.model_size, bias=True)
+            root.blocks.append(blk)
+
+        root.text_encoder = Node()
+        root.text_encoder.text_embedding = nn.Embedding(cfg.text_vocab_size, cfg.text_model_size)
+        root.text_encoder.blocks = []
+        for _ in range(cfg.text_num_layers):
+            blk = Node()
+            blk.attention = Node()
+            blk.attention.wq = nn.Linear(cfg.text_model_size, cfg.text_model_size, bias=False)
+            blk.attention.wk = nn.Linear(cfg.text_model_size, cfg.text_model_size, bias=False)
+            blk.attention.wv = nn.Linear(cfg.text_model_size, cfg.text_model_size, bias=False)
+            blk.attention.wo = nn.Linear(cfg.text_model_size, cfg.text_model_size, bias=False)
+            blk.attention.gate = nn.Linear(cfg.text_model_size, cfg.text_model_size, bias=False)
+            blk.attention.q_norm = WeightNode((cfg.text_num_heads, cfg.text_model_size // cfg.text_num_heads))
+            blk.attention.k_norm = WeightNode((cfg.text_num_heads, cfg.text_model_size // cfg.text_num_heads))
+            blk.attention_norm = WeightNode((cfg.text_model_size,))
+            blk.mlp_norm = WeightNode((cfg.text_model_size,))
+            blk.mlp = Node()
+            blk.mlp.w1 = nn.Linear(cfg.text_model_size, cfg.text_intermediate_size, bias=False)
+            blk.mlp.w2 = nn.Linear(cfg.text_intermediate_size, cfg.text_model_size, bias=False)
+            blk.mlp.w3 = nn.Linear(cfg.text_model_size, cfg.text_intermediate_size, bias=False)
+            root.text_encoder.blocks.append(blk)
+        root.text_norm = WeightNode((cfg.text_model_size,))
+
+        root.speaker_encoder = Node()
+        root.speaker_encoder.in_proj = nn.Linear(cfg.speaker_patch_size * cfg.latent_size, cfg.speaker_model_size, bias=True)
+        root.speaker_encoder.blocks = []
+        for _ in range(cfg.speaker_num_layers):
+            blk = Node()
+            blk.attention = Node()
+            blk.attention.wq = nn.Linear(cfg.speaker_model_size, cfg.speaker_model_size, bias=False)
+            blk.attention.wk = nn.Linear(cfg.speaker_model_size, cfg.speaker_model_size, bias=False)
+            blk.attention.wv = nn.Linear(cfg.speaker_model_size, cfg.speaker_model_size, bias=False)
+            blk.attention.wo = nn.Linear(cfg.speaker_model_size, cfg.speaker_model_size, bias=False)
+            blk.attention.gate = nn.Linear(cfg.speaker_model_size, cfg.speaker_model_size, bias=False)
+            blk.attention.q_norm = WeightNode((cfg.speaker_num_heads, cfg.speaker_model_size // cfg.speaker_num_heads))
+            blk.attention.k_norm = WeightNode((cfg.speaker_num_heads, cfg.speaker_model_size // cfg.speaker_num_heads))
+            blk.attention_norm = WeightNode((cfg.speaker_model_size,))
+            blk.mlp_norm = WeightNode((cfg.speaker_model_size,))
+            blk.mlp = Node()
+            blk.mlp.w1 = nn.Linear(cfg.speaker_model_size, cfg.speaker_intermediate_size, bias=False)
+            blk.mlp.w2 = nn.Linear(cfg.speaker_intermediate_size, cfg.speaker_model_size, bias=False)
+            blk.mlp.w3 = nn.Linear(cfg.speaker_model_size, cfg.speaker_intermediate_size, bias=False)
+            root.speaker_encoder.blocks.append(blk)
+        root.speaker_norm = WeightNode((cfg.speaker_model_size,))
+
+        return root
+
+    def _load_state_dict(self, state: dict[str, np.ndarray]) -> None:
+        mx = self.mx
+        self._all_checkpoint_keys = sorted(state.keys())
+        for key, value in state.items():
+            module_path, field = key.rsplit(".", 1)
+            obj = self._resolve_path(module_path)
+            setattr(obj, field, mx.array(value))
+
+    def _load_tree_weights(self, weights_path: Path) -> None:
+        if hasattr(self.tree, "load_weights"):
+            self.tree.load_weights(str(weights_path))
+            return
+        state = _load_dit_state(weights_path, dtype_name="float16")
+        self._load_state_dict(state)
+
+    def save_weights(self, path: str | Path) -> Path:
+        out = Path(path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        if hasattr(self.tree, "save_weights"):
+            self.tree.save_weights(str(out))
+            return out
+
+        if not self._all_checkpoint_keys:
+            raise RuntimeError("No checkpoint keys are tracked for fallback save.")
+        payload = {k: np.asarray(self.t(k)) for k in self._all_checkpoint_keys}
+        save_file_np(payload, str(out))
+        return out
+
+    def _apply_linear_path(self, x: Any, path: str, *, bias: bool = False) -> Any:
+        mod = self._resolve_path(path)
+        if self.quantize_mode != "none":
+            return mod(x)
+        b = getattr(mod, "bias", None) if bias else None
+        return _linear(x, mod.weight, self.mx, b)
+
+    def _swiglu_paths(self, x: Any, *, w1_path: str, w2_path: str, w3_path: str) -> Any:
+        if self.quantize_mode == "none":
+            return _swiglu(
+                x,
+                self._resolve_path(w1_path).weight,
+                self._resolve_path(w2_path).weight,
+                self._resolve_path(w3_path).weight,
+                self.mx,
+            )
+
+        mx = self.mx
+        orig_dtype = x.dtype
+        x32 = x.astype(mx.float32)
+        h1 = self._apply_linear_path(x32, w1_path)
+        h3 = self._apply_linear_path(x32, w3_path)
+        out = self._apply_linear_path(_silu(h1, mx) * h3, w2_path)
+        return out.astype(orig_dtype)
+
+    def _quantize_predicate(self, path: str, module: Any) -> bool:
+        parts = [p for p in path.split(".") if p]
+        if any(p in _QUANTIZE_SKIP for p in parts):
+            return False
+        if parts and any(parts[-1].endswith(suffix) for suffix in _QUANTIZE_SKIP_SUFFIXES):
+            return False
+        return isinstance(module, self.nn.Linear)
+
+    def apply_quantization(self, *, mode: str, group_size: int = 64) -> None:
+        mode = _normalize_quantize_mode(mode)
+        if mode == "none":
+            self.quantize_mode = "none"
+            self._quantized_modules = {}
+            return
+
+        selected: dict[str, int] = {}
+
+        if mode == "8bit":
+            def pred(path: str, module: Any) -> bool:
+                keep = self._quantize_predicate(path, module)
+                if keep:
+                    selected[path] = 8
+                return keep
+
+            self.nn.quantize(self.tree, group_size=group_size, bits=8, class_predicate=pred)
+        else:
+            def pred_dit(path: str, module: Any) -> bool:
+                keep = self._quantize_predicate(path, module) and (
+                    path.startswith("blocks.") or path.startswith("cond_module.")
+                )
+                if keep:
+                    selected[path] = 4
+                return keep
+
+            def pred_encoder(path: str, module: Any) -> bool:
+                keep = self._quantize_predicate(path, module) and (
+                    path.startswith("text_encoder.") or path.startswith("speaker_encoder.")
+                )
+                if keep:
+                    selected[path] = 8
+                return keep
+
+            self.nn.quantize(self.tree, group_size=group_size, bits=4, class_predicate=pred_dit)
+            self.nn.quantize(self.tree, group_size=group_size, bits=8, class_predicate=pred_encoder)
+
+        self.quantize_mode = mode
+        self._quantized_modules = selected
+
+    def quantize_config(self, *, group_size: int = 64) -> QuantizeConfig:
+        if self.quantize_mode == "none":
+            raise ValueError("Model is not quantized.")
+        bits = 8 if self.quantize_mode == "8bit" else 4
+        return QuantizeConfig(
+            mode=self.quantize_mode,
+            bits=bits,
+            group_size=group_size,
+            quantized_modules=sorted(self._quantized_modules.keys()),
+        )
 
     def _self_attention(
         self,
@@ -215,9 +589,9 @@ class MlxEchoDiT:
         mx = self.mx
         b, t, _ = x.shape
 
-        q = _linear(x, self.t(f"{prefix}.wq.weight"), mx)
-        k = _linear(x, self.t(f"{prefix}.wk.weight"), mx)
-        v = _linear(x, self.t(f"{prefix}.wv.weight"), mx)
+        q = self._apply_linear_path(x, f"{prefix}.wq")
+        k = self._apply_linear_path(x, f"{prefix}.wk")
+        v = self._apply_linear_path(x, f"{prefix}.wv")
 
         q = _reshape_heads(q, num_heads, mx)
         k = _reshape_heads(k, num_heads, mx)
@@ -248,8 +622,8 @@ class MlxEchoDiT:
         y = mx.matmul(attn, v)
         y = _merge_heads(y, mx)
 
-        y = y * _sigmoid(_linear(x, self.t(f"{prefix}.gate.weight"), mx), mx)
-        y = _linear(y, self.t(f"{prefix}.wo.weight"), mx)
+        y = y * _sigmoid(self._apply_linear_path(x, f"{prefix}.gate"), mx)
+        y = self._apply_linear_path(y, f"{prefix}.wo")
 
         if query_mask is not None:
             y = y * mx.reshape(query_mask.astype(y.dtype), (b, t, 1))
@@ -270,9 +644,9 @@ class MlxEchoDiT:
         b, t, _ = x.shape
 
         prefix = f"blocks.{layer_idx}.attention"
-        q = _linear(x, self.t(f"{prefix}.wq.weight"), mx)
-        k = _linear(x, self.t(f"{prefix}.wk.weight"), mx)
-        v = _linear(x, self.t(f"{prefix}.wv.weight"), mx)
+        q = self._apply_linear_path(x, f"{prefix}.wq")
+        k = self._apply_linear_path(x, f"{prefix}.wk")
+        v = self._apply_linear_path(x, f"{prefix}.wv")
 
         q = _reshape_heads(q, self.config.num_heads, mx)
         k = _reshape_heads(k, self.config.num_heads, mx)
@@ -330,8 +704,8 @@ class MlxEchoDiT:
 
         y = mx.matmul(attn, v_full)
         y = _merge_heads(y, mx)
-        y = y * _sigmoid(_linear(x, self.t(f"{prefix}.gate.weight"), mx), mx)
-        y = _linear(y, self.t(f"{prefix}.wo.weight"), mx)
+        y = y * _sigmoid(self._apply_linear_path(x, f"{prefix}.gate"), mx)
+        y = self._apply_linear_path(y, f"{prefix}.wo")
         return y
 
     def _lowrank_adaln(self, x: Any, *, prefix: str, shift: Any, scale: Any, gate: Any) -> tuple[Any, Any]:
@@ -339,8 +713,8 @@ class MlxEchoDiT:
 
         def _lr(vec: Any, down_key: str, up_w_key: str, up_b_key: str) -> Any:
             h = _silu(vec, mx)
-            h = _linear(h, self.t(down_key), mx)
-            h = _linear(h, self.t(up_w_key), mx, self.t(up_b_key))
+            h = self._apply_linear_path(h, down_key.removesuffix(".weight"))
+            h = self._apply_linear_path(h, up_w_key.removesuffix(".weight"), bias=True)
             return vec + h
 
         shift = _lr(
@@ -397,7 +771,12 @@ class MlxEchoDiT:
         x = x + h
 
         h = _rms_norm(x, self.t(f"{prefix}.mlp_norm.weight"), mx, self.config.norm_eps)
-        h = _swiglu(h, self.t(mlp_w1_key), self.t(mlp_w2_key), self.t(mlp_w3_key), mx)
+        h = self._swiglu_paths(
+            h,
+            w1_path=mlp_w1_key.removesuffix(".weight"),
+            w2_path=mlp_w2_key.removesuffix(".weight"),
+            w3_path=mlp_w3_key.removesuffix(".weight"),
+        )
         h = h * mx.reshape(mask.astype(h.dtype), (mask.shape[0], mask.shape[1], 1))
         x = x + h
         return x
@@ -476,7 +855,7 @@ class MlxEchoDiT:
         x, mask = self._patch_speaker_latents(speaker_latents, speaker_mask)
 
         # Run speaker encoder in float32 to avoid precision drift in KV caches
-        x = _linear(x.astype(mx.float32), self.t("speaker_encoder.in_proj.weight"), mx, self.t("speaker_encoder.in_proj.bias"))
+        x = self._apply_linear_path(x.astype(mx.float32), "speaker_encoder.in_proj", bias=True)
         x = x / 6.0
         x = x * mx.reshape(mask.astype(x.dtype), (mask.shape[0], mask.shape[1], 1))
 
@@ -497,10 +876,10 @@ class MlxEchoDiT:
         x = x * mx.reshape(mask.astype(x.dtype), (mask.shape[0], mask.shape[1], 1))
         return x, mask
 
-    def _project_kv(self, hidden: Any, *, k_weight: Any, v_weight: Any, k_norm_weight: Any) -> tuple[Any, Any]:
+    def _project_kv(self, hidden: Any, *, k_weight: str, v_weight: str, k_norm_weight: Any) -> tuple[Any, Any]:
         mx = self.mx
-        k = _linear(hidden, k_weight, mx)
-        v = _linear(hidden, v_weight, mx)
+        k = self._apply_linear_path(hidden, k_weight)
+        v = self._apply_linear_path(hidden, v_weight)
         k = _rms_norm_head(_reshape_heads(k, self.config.num_heads, mx), k_norm_weight, mx, self.config.norm_eps)
         v = _reshape_heads(v, self.config.num_heads, mx)
         # Upcast KV caches to float32 so they match the DiT residual stream precision.
@@ -516,8 +895,8 @@ class MlxEchoDiT:
         for i in range(self.config.num_layers):
             k, v = self._project_kv(
                 hidden,
-                k_weight=self.t(f"blocks.{i}.attention.wk_text.weight"),
-                v_weight=self.t(f"blocks.{i}.attention.wv_text.weight"),
+                k_weight=f"blocks.{i}.attention.wk_text",
+                v_weight=f"blocks.{i}.attention.wv_text",
                 k_norm_weight=self.t(f"blocks.{i}.attention.k_norm.weight"),
             )
             kv.append((k, v))
@@ -529,8 +908,8 @@ class MlxEchoDiT:
         for i in range(self.config.num_layers):
             k, v = self._project_kv(
                 hidden,
-                k_weight=self.t(f"blocks.{i}.attention.wk_speaker.weight"),
-                v_weight=self.t(f"blocks.{i}.attention.wv_speaker.weight"),
+                k_weight=f"blocks.{i}.attention.wk_speaker",
+                v_weight=f"blocks.{i}.attention.wv_speaker",
                 k_norm_weight=self.t(f"blocks.{i}.attention.k_norm.weight"),
             )
             kv.append((k, v))
@@ -542,11 +921,11 @@ class MlxEchoDiT:
         t = mx.reshape(timesteps.astype(self.dtype), (batch,))
 
         h = _timestep_embedding(t, self.config.timestep_embed_size, mx, self.dtype)
-        h = _linear(h, self.t("cond_module.0.weight"), mx)
+        h = self._apply_linear_path(h, "cond_module.0")
         h = _silu(h, mx)
-        h = _linear(h, self.t("cond_module.2.weight"), mx)
+        h = self._apply_linear_path(h, "cond_module.2")
         h = _silu(h, mx)
-        h = _linear(h, self.t("cond_module.4.weight"), mx)
+        h = self._apply_linear_path(h, "cond_module.4")
 
         shift, scale, gate = mx.split(h, 3, axis=-1)
         return shift, scale, gate
@@ -571,7 +950,7 @@ class MlxEchoDiT:
         if d != self.config.latent_size:
             raise ValueError(f"Latent dim mismatch: expected {self.config.latent_size}, got {d}")
 
-        x = _linear(x, self.t("in_proj.weight"), mx, self.t("in_proj.bias"))
+        x = self._apply_linear_path(x, "in_proj", bias=True)
         shift, scale, gate = self._cond_vectors(timesteps, b)
         # Keep conditioning in float32 too
         shift, scale, gate = shift.astype(mx.float32), scale.astype(mx.float32), gate.astype(mx.float32)
@@ -601,17 +980,16 @@ class MlxEchoDiT:
                 scale=scale,
                 gate=gate,
             )
-            h = _swiglu(
+            h = self._swiglu_paths(
                 h,
-                self.t(f"blocks.{i}.mlp.w1.weight"),
-                self.t(f"blocks.{i}.mlp.w2.weight"),
-                self.t(f"blocks.{i}.mlp.w3.weight"),
-                mx,
+                w1_path=f"blocks.{i}.mlp.w1",
+                w2_path=f"blocks.{i}.mlp.w2",
+                w3_path=f"blocks.{i}.mlp.w3",
             )
             x = x + g * h
 
         x = _rms_norm(x, self.t("out_norm.weight"), mx, self.config.norm_eps)
-        x = _linear(x, self.t("out_proj.weight"), mx, self.t("out_proj.bias"))
+        x = self._apply_linear_path(x, "out_proj", bias=True)
         return x
 
     def forward_step(

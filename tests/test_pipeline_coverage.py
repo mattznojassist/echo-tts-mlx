@@ -2,16 +2,34 @@
 
 from __future__ import annotations
 
+import importlib.util
 from pathlib import Path
+import subprocess
+import sys
 
 import numpy as np
 import pytest
 
 
+def _mlx_runtime_available() -> bool:
+    if importlib.util.find_spec("mlx") is None:
+        return False
+    proc = subprocess.run(
+        [sys.executable, "-c", "import mlx.core as mx; _ = mx.array([0], dtype=mx.float16)"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    return proc.returncode == 0
+
+
+HAS_MLX = _mlx_runtime_available()
+
+
 # Skip everything if MLX isn't available or weights aren't present
 pytestmark = pytest.mark.skipif(
-    not Path("weights/converted/dit_weights.safetensors").exists(),
-    reason="Converted weights not available",
+    (not Path("weights/converted/dit_weights.safetensors").exists()) or (not HAS_MLX),
+    reason="Converted weights not available or MLX runtime unavailable",
 )
 
 
@@ -41,11 +59,41 @@ def test_validate_quantize_case_insensitive():
     assert _validate_quantize_mode(" 8BIT ") == "8bit"
 
 
-def test_from_pretrained_rejects_quantize():
+def test_from_pretrained_accepts_quantize_mode(monkeypatch: pytest.MonkeyPatch):
     from echo_tts_mlx.pipeline import EchoTTS
 
-    with pytest.raises(NotImplementedError, match="not implemented"):
-        EchoTTS.from_pretrained("weights/converted", quantize="4bit")
+    sentinel_config = object()
+    sentinel_model = object()
+    sentinel_autoencoder = object()
+    sentinel_pca = object()
+    seen: dict[str, object] = {}
+
+    class DummyEchoTTS(EchoTTS):
+        def __init__(self, *, model, autoencoder, config, pca_state, quantize, weights_dir=None):  # type: ignore[no-untyped-def]
+            seen["model"] = model
+            seen["autoencoder"] = autoencoder
+            seen["config"] = config
+            seen["pca_state"] = pca_state
+            seen["quantize"] = quantize
+
+    monkeypatch.setattr("echo_tts_mlx.pipeline.load_model_config", lambda _weights_dir: sentinel_config)
+    monkeypatch.setattr(
+        "echo_tts_mlx.pipeline.MlxEchoDiT.from_pretrained",
+        lambda _weights_dir, dtype="float16", quantize="none": sentinel_model,
+    )
+    monkeypatch.setattr(
+        "echo_tts_mlx.pipeline.MlxFishS1DAC.from_pretrained",
+        lambda _weights_dir, dtype="float32": sentinel_autoencoder,
+    )
+    monkeypatch.setattr("echo_tts_mlx.pipeline.load_pca_state", lambda _weights_dir: sentinel_pca)
+
+    out = DummyEchoTTS.from_pretrained("weights/converted", quantize="4bit")
+    assert isinstance(out, DummyEchoTTS)
+    assert seen["model"] is sentinel_model
+    assert seen["autoencoder"] is sentinel_autoencoder
+    assert seen["config"] is sentinel_config
+    assert seen["pca_state"] is sentinel_pca
+    assert seen["quantize"] == "4bit"
 
 
 # ── _is_mlx_array ─────────────────────────────────────────────────────────

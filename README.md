@@ -4,7 +4,7 @@
 
 An MLX port of [Echo-TTS](https://github.com/jordandare/echo-tts) — a diffusion-based multi-speaker text-to-speech model. Generates high-quality 44.1 kHz speech from text, optionally cloning a speaker from a reference audio clip.
 
-**Status:** ✅ Functional (v0.1.0) — Quantization not yet implemented
+**Status:** ✅ Functional (v0.1.0) — 8-bit and mixed 4-bit/8-bit quantization support available
 
 ## Features
 
@@ -59,6 +59,19 @@ echo-tts-mlx generate \
   --output out_speaker.wav \
   --weights ./weights/converted \
   --seed 42
+
+# 4. Quantized generation (runtime quantization)
+echo-tts-mlx generate \
+  --text "Quantized inference test." \
+  --output out_q8.wav \
+  --weights ./weights/converted \
+  --quantize 8bit
+
+# 5. Save quantized checkpoint package for faster future loads
+echo-tts-mlx convert \
+  --output ./weights/converted \
+  --quantize 8bit \
+  --save-quantized ./weights/quantized-8bit
 ```
 
 ## Python API
@@ -152,7 +165,7 @@ pytest --cov=src/echo_tts_mlx --cov-report=term-missing
 
 ## Roadmap
 
-- [ ] **Quantization** — 4-bit/8-bit DiT + encoder quantization via `mlx.nn.quantize()` (CLI flag exists, implementation pending). Expected: ~50% memory reduction (4GB → 1.5–2.5GB)
+- [x] **Quantization** — Runtime and saved-checkpoint quantization (`8bit`, `4bit` mixed with 8-bit encoders) via `mlx.nn.quantize()`
 - [ ] **Performance optimization** — Fused attention kernels, step distillation, streaming DAC decode
 - [ ] **Tail pitch fix** — Investigate F0 instability in final 2s of generated audio
 

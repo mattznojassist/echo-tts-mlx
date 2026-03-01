@@ -480,6 +480,18 @@ def build_parser() -> argparse.ArgumentParser:
         default="dit,dac,pca",
         help="Comma-separated component list from: dit,dac,pca",
     )
+    p.add_argument(
+        "--quantize",
+        choices=("none", "8bit", "4bit"),
+        default="none",
+        help="Optional post-conversion quantization mode for DiT weights",
+    )
+    p.add_argument(
+        "--save-quantized",
+        type=Path,
+        default=None,
+        help="Optional output directory to save a quantized checkpoint package",
+    )
     return p
 
 
@@ -508,6 +520,15 @@ def main(argv: list[str] | None = None) -> int:
         output_dir=args.output,
         settings=settings,
     )
+
+    if args.save_quantized is not None:
+        if args.quantize == "none":
+            raise ValueError("--save-quantized requires --quantize 8bit or --quantize 4bit.")
+        from .pipeline import EchoTTS
+
+        pipe = EchoTTS.from_pretrained(args.output, dtype=args.dtype, quantize=args.quantize)
+        saved_dir = pipe.save_quantized(args.save_quantized)
+        print(f"Saved quantized package: {saved_dir}")
 
     print("Conversion complete")
     print(f"Output dir: {result['output_dir']}")
