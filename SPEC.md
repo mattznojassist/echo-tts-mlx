@@ -744,8 +744,8 @@ The model totals **2.38B parameters / 4.54 GB** at float16:
 | Component | Parameters | Size (f16) | Quantizable? |
 |---|---|---|---|
 | DiT blocks (24×) | 1,774,583,808 | 3,384 MB | ✅ Yes |
-| Text encoder (4 blocks) | 293,672,960 | 560 MB | ✅ Yes (8-bit only) |
-| Speaker encoder (4 blocks) | 293,672,960 | 560 MB | ✅ Yes (8-bit only) |
+| Text encoder (14 blocks) | 293,672,960 | 560 MB | ✅ Yes (8-bit only) |
+| Speaker encoder (14 blocks) | 293,672,960 | 560 MB | ✅ Yes (8-bit only) |
 | Conditioning MLP (`cond_module`) | 17,825,792 | 34 MB | ✅ Yes |
 | In/out projections | 330,808 | 0.6 MB | ❌ No (too small) |
 | Norms + embeddings | 332,288 | 0.6 MB | ❌ No (precision-sensitive) |
