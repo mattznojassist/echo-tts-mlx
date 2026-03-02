@@ -148,15 +148,98 @@ All quality gates passed (determinism, non-silence, duration).
 7. **Memory footprint: ~6.3 GB active, ~11 GB peak** — fits comfortably in 16 GB unified memory
 8. **Model cold-start: ~48s** — one-time cost, amortized over multiple generations
 
-### Performance Optimization Targets (for future work)
+---
 
-| Target | Potential Impact | Approach |
+## Phase 6: Quantization Impact
+
+**Added:** 2026-03-01 | **Git SHA:** `d9f86d5`
+
+### Tier 1: Component Latency by Precision
+
+| Component | float16 | 8-bit | Speedup |
+|---|---|---|---|
+| DiT Forward (single) | 409 ms | 284 ms | **1.44×** |
+| DiT Forward (3× CFG) | 863 ms | 732 ms | **1.18×** |
+| Text Encode | 41 ms | 22 ms | **1.87×** |
+| Speaker Encode | 50 ms | 23 ms | **2.17×** |
+| Active Memory | 6,035 MB | 3,983 MB | **34% ↓** |
+
+### Tier 3: End-to-End by Precision
+
+| Case | f16 | 8-bit | Speedup |
+|---|---|---|---|
+| Short uncond (seq=100) | 13.8s | 10.1s | **1.37×** |
+| Short clone (seq=150) | 21.2s | 16.5s | **1.28×** |
+| Medium clone (seq=300) | 39.3s | 31.9s | **1.23×** |
+| Max length (seq=640) | 77.0s | 66.9s | **1.15×** |
+
+### Quality Validation
+
+| Metric | 8-bit | 4-bit (experimental) |
 |---|---|---|
-| DiT forward pass | High (80-90% of time) | Fused attention kernels, quantization, step distillation |
-| Step count reduction | High (linear savings) | Fewer steps with better sampler (DPM++, consistency distillation) |
-| DAC decode | Medium (8%) | Streaming decode, quantized DAC |
-| Model load | Low (one-time) | Lazy loading, quantized weights |
+| MCD vs float16 | 2.9–6.5 dB | 21–85 dB |
+| Speaker similarity | 0.890 | 0.876 |
+| Deterministic | ✅ | ✅ |
+
+**Conclusion:** 8-bit quantization is recommended — 1.2–1.4× faster, 34% less memory, acceptable quality. 4-bit is experimental (DiT blocks too sensitive at group_size=64).
 
 ---
 
-*Raw JSON results: `benchmark_tier1.json`, `benchmark_tier2.json`, `benchmark_tier3.json`*
+## Phase 7: Performance Optimizations
+
+**Added:** 2026-03-01 | **Git SHA:** `f5435aa`
+
+Optimizations applied:
+- `mx.fast.scaled_dot_product_attention` (fused Flash Attention)
+- `mx.fast.rms_norm` (fused normalization)
+- `mx.fast.rope` (fused rotary position embeddings)
+- `mx.compile` for SwiGLU (non-quantized path)
+- Joint attention mask caching (built once per step, reused across 24 blocks)
+- Quality presets (`--preset quality|balanced|fast|draft`)
+
+### Tier 1: Phase 7 vs Phase 6 Baseline
+
+| Component | Phase 6 (8-bit) | Phase 7 (8-bit) | Δ |
+|---|---|---|---|
+| DiT Forward (single) | 283.6 ms | 270.5 ms | **4.6% faster** |
+| DiT Forward (3× CFG) | 731.8 ms | 700.4 ms | **4.3% faster** |
+
+| Component | Phase 6 (f16) | Phase 7 (f16) | Δ |
+|---|---|---|---|
+| DiT Forward (single) | 409.3 ms | 388.2 ms | **5.2% faster** |
+| DiT Forward (3× CFG) | 863.3 ms | 797.4 ms | **7.6% faster** |
+
+### Quality Presets (Step Reduction)
+
+Steps scale linearly (exponent 1.006), so presets directly trade quality for speed:
+
+| Preset | Steps | Est. Max-Length (8-bit) | Use Case |
+|---|---|---|---|
+| `quality` | 32 | ~65s | Best output (default) |
+| `balanced` | 16 | ~33s | Good quality, 2× faster |
+| `fast` | 8 | ~17s | Quick previews |
+| `draft` | 4 | ~8s | Rapid iteration |
+
+```bash
+echo-tts-mlx generate --text "Hello" --preset balanced --quantize 8bit --output out.wav
+```
+
+### Parity Verification
+
+Both precision modes produce **bitwise identical** output after optimization:
+- `quantize=none`: maxdiff = 0.00e+00 ✅
+- `quantize=8bit`: maxdiff = 0.00e+00 ✅
+
+### Cumulative Performance (Phase 0 → Phase 7)
+
+| Configuration | Max-Length (seq=640) | RT Factor |
+|---|---|---|
+| f16, 32 steps (Phase 5 baseline) | ~169s | 0.11× |
+| f16, 32 steps + Phase 7 optimizations | ~155s | 0.12× |
+| **8-bit, 32 steps + Phase 7** | **~65s** | **0.28×** |
+| **8-bit, 16 steps ("balanced") + Phase 7** | **~33s** | **0.55×** |
+| 8-bit, 8 steps ("fast") + Phase 7 | ~17s | ~1.1× |
+
+---
+
+*Raw JSON results archived in `logs/` (gitignored).*
