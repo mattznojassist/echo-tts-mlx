@@ -2,23 +2,26 @@
 
 > Echo-TTS inference on Apple Silicon via [MLX](https://github.com/ml-explore/mlx).
 
-An MLX port of [Echo-TTS](https://github.com/jordandare/echo-tts) — a diffusion-based multi-speaker text-to-speech model. Generates high-quality 44.1 kHz speech from text, optionally cloning a speaker from a reference audio clip.
+An MLX port of [Echo-TTS](https://github.com/jordandare/echo-tts), a diffusion-based multi-speaker text-to-speech model. It generates 44.1 kHz speech from text with optional speaker cloning from a reference clip.
 
-**Status:** ✅ Complete (v1.0.0) — full-featured MLX inference with 8-bit quantization
+**Status:** `v1.0.0` (production/stable)
 
 ## Features
 
 - Native Apple Silicon inference (M1/M2/M3/M4)
-- No PyTorch dependency at runtime
-- Speaker cloning from reference audio (optional)
+- No PyTorch runtime dependency
+- Optional speaker cloning from reference audio
 - Dual classifier-free guidance (text + speaker)
-- Comprehensive benchmark suite (3 tiers)
-- 92%+ test coverage on all core components (137 tests)
-- CLI and Python API
+- Quantization modes: `none`, `8bit`, `4bit` (experimental), `mxfp4`, `mixed`
+- Quality presets: `quality`, `balanced`, `fast`, `draft`
+- Tail trimming modes: `latent`, `energy`, `f0`
+- Benchmark suite (3 tiers)
+- `python -m echo_tts_mlx` CLI entrypoint
+- 159 tests and 85% code coverage
 
 ## Requirements
 
-- macOS with Apple Silicon (M1+)
+- macOS with Apple Silicon
 - Python >= 3.10
 - MLX >= 0.31.0
 
@@ -38,40 +41,40 @@ pip install ".[dev]"
 ## Quick Start
 
 ```bash
-# 1. Convert local upstream checkpoints
+# 1) Convert upstream checkpoints
+# (defaults are weights/upstream/*.safetensors -> weights/converted)
 echo-tts-mlx convert \
   --dit weights/upstream/dit_model.safetensors \
   --dac weights/upstream/dac_model.safetensors \
   --pca weights/upstream/pca_state.safetensors \
-  --output ./weights/converted/
+  --output weights/converted
 
-# 2. Generate speech
+# 2) Generate speech
 echo-tts-mlx generate \
-  --text "Hello, this is Echo TTS running on Apple Silicon." \
+  --text "Hello, this is Echo-TTS on Apple Silicon." \
   --output out.wav \
-  --weights ./weights/converted \
+  --weights weights/converted \
+  --preset balanced \
+  --trim-mode f0 \
   --seed 42
 
-# 3. Optional speaker-conditioned generation
+# 3) Speaker-conditioned generation
 echo-tts-mlx generate \
-  --text "Hello, this is Echo TTS running on Apple Silicon." \
-  --speaker ref_audio.wav \
-  --output out_speaker.wav \
-  --weights ./weights/converted \
-  --seed 42
+  --text "This sample uses reference voice conditioning." \
+  --speaker ref.wav \
+  --output out_clone.wav \
+  --weights weights/converted \
+  --quantize mixed \
+  --preset quality
 
-# 4. Quantized generation (runtime quantization)
-echo-tts-mlx generate \
-  --text "Quantized inference test." \
-  --output out_q8.wav \
-  --weights ./weights/converted \
-  --quantize 8bit
-
-# 5. Save quantized checkpoint package for faster future loads
+# 4) Save a quantized checkpoint package
 echo-tts-mlx convert \
-  --output ./weights/converted \
+  --output weights/converted \
   --quantize 8bit \
-  --save-quantized ./weights/quantized-8bit
+  --save-quantized weights/quantized-8bit
+
+# 5) Module entrypoint (equivalent CLI)
+python -m echo_tts_mlx info --weights weights/converted
 ```
 
 ## Python API
@@ -79,120 +82,88 @@ echo-tts-mlx convert \
 ```python
 from echo_tts_mlx import EchoTTS
 
-model = EchoTTS.from_pretrained("./weights/converted", dtype="float16")
+pipe = EchoTTS.from_pretrained(
+    "weights/converted",
+    dtype="float16",
+    quantize="mixed",  # none | 8bit | 4bit | mxfp4 | mixed
+)
 
-audio = model.generate(
-    text="Hello, this is a test.",
-    speaker_audio=None,  # or np.ndarray loaded from a reference clip
-    num_steps=32,
+audio = pipe.generate(
+    text="Hello from Echo-TTS MLX.",
+    speaker_audio=None,
+    sequence_length=200,
+    num_steps=16,
     cfg_scale_text=3.0,
     cfg_scale_speaker=8.0,
+    truncation_factor=0.8,
+    trim_latents=True,
+    trim_mode="f0",  # latent | energy | f0
     seed=42,
 )
 
-model.save_audio(audio, "out.wav")
+pipe.save_audio(audio, "out.wav")
 ```
 
-## Benchmarks
+## Quantization Guidance
 
-Baseline results on Mac mini (M4, 16GB, MLX 0.31.0, float16). Full results in [`docs/BENCHMARK_RESULTS_MAC_MINI.md`](docs/BENCHMARK_RESULTS_MAC_MINI.md).
-
-### Component Latency (Tier 1)
-
-| Component | Median |
+| Mode | When To Use |
 |---|---|
-| DiT Forward (3× CFG) | 854 ms/step |
-| DiT Forward (single) | 399 ms/step |
-| DAC Decode | 1,679 ms |
-| DAC Encode | 762 ms |
-| Model Cold Load | 48.5 s |
+| `none` | Baseline float16 quality |
+| `8bit` | Stable production default |
+| `4bit` | Experimental only |
+| `mxfp4` | Fastest short/medium diffusion workloads |
+| `mixed` | Speed/quality tradeoff with sensitive layers at 8-bit |
 
-### End-to-End Generation (Tier 3)
+## Benchmarks (Mac mini M4, 16GB)
 
-| Case | Profile | Wall Time | Audio | RT Factor |
-|---|---|---|---|---|
-| Short unconditional | seq=100, 32 steps | 55s | 0.9s | 0.017× |
-| Short clone (5s ref) | seq=150, 32 steps | 90s | 5.5s | 0.061× |
-| Medium clone (10s ref) | seq=300, 32 steps | 114s | 13.7s | 0.119× |
-| Max length (10s ref) | seq=640, 32 steps | 169s | 18.2s | 0.107× |
+Source: Phase 8 benchmark run (March 2, 2026).
 
-### Scaling Characteristics (Tier 2)
+### Validation
 
-- **Diffusion steps:** Scale linearly (exponent 1.006) — halving steps halves time
-- **Sequence length:** Sub-quadratic scaling (exponent 0.87)
-- **Speaker/text length:** Minimal impact on diffusion time
-- **Memory:** ~6.3 GB active, ~11 GB peak
+- 159 tests passed
+- 85% code coverage
 
-### Quantization Impact (8-bit vs float16)
+### Tier 1 Highlights
 
-| Component | float16 | 8-bit | Speedup |
-|---|---|---|---|
-| DiT Forward (single) | 409 ms | 284 ms | **1.44×** |
-| DiT Forward (3× CFG) | 863 ms | 732 ms | **1.18×** |
-| Text Encode | 41 ms | 22 ms | **1.87×** |
-| Speaker Encode | 50 ms | 23 ms | **2.17×** |
-| Active Memory | 6,035 MB | 3,983 MB | **34% ↓** |
+| Metric | f16 | Best Quantized |
+|---|---|---|
+| DiT forward (single) | 377.6ms | 254.9ms (`mxfp4`) |
+| DiT forward (CFG) | 806.2ms | 696.5ms (`mixed`) |
+| Text encode | 37.3ms | 20.2ms (`8bit`/`mixed`) |
+| Speaker encode | 38.4ms | 21.1ms (`mixed`) |
 
-> **4-bit (experimental):** Similar speed gains to 8-bit but with significant quality degradation (MCD 21–85 dB vs baseline). Not recommended for production use.
+### Tier 3 Highlights (End-to-End)
 
-### Running Benchmarks
+| Case | f16 | Best Quantized |
+|---|---|---|
+| Short unconditioned | 12.1s | 9.3s (`mixed`) |
+| Medium unconditioned | 19.5s | 15.7s (`mixed`) |
+| Long unconditioned | 31.4s | 29.3s (`mxfp4`) |
+| Long cloned | 61.3s | 60.2s (`mxfp4`) |
+
+Full tables are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
+## Testing
 
 ```bash
-# Component microbenchmarks
-python -m benchmarks.run_benchmarks --tier 1 --output tier1.json
-
-# Quantized benchmarks
-python -m benchmarks.run_benchmarks --tier 1 --quantize 8bit --output tier1_8bit.json
-
-# Pipeline + scaling sweeps (~40 min)
-python -m benchmarks.run_benchmarks --tier 2 --output tier2.json
-
-# Cross-implementation standard cases
-python -m benchmarks.run_benchmarks --tier 3 --output tier3.json
-
-# Compare two runs
-python -m benchmarks.compare baseline.json current.json
-```
-
-## Test Coverage
-
-137 tests, all core components at 92%+ coverage:
-
-| Module | Coverage |
-|---|---|
-| `tokenizer.py` | 100% |
-| `sampler.py` | 98% |
-| `utils.py` | 98% |
-| `config.py` | 96% |
-| `model.py` | 95% |
-| `autoencoder.py` | 94% |
-| `pipeline.py` | 92% |
-| `pca.py` | 92% |
-
-```bash
-# Run tests
-pip install ".[dev]"
 pytest
-
-# Run with coverage
 pytest --cov=src/echo_tts_mlx --cov-report=term-missing
 ```
 
 ## Documentation
 
-- [Architecture](docs/ARCHITECTURE.md) — pipeline overview, model structure, weight format
-- [Quantization Guide](docs/QUANTIZATION.md) — usage, quality measurements, what gets quantized
-- [Benchmark Spec](docs/BENCHMARK_SPEC.md) — benchmark methodology and tier definitions
-- [Benchmark Results](docs/BENCHMARK_RESULTS_MAC_MINI.md) — baseline Mac mini M4 results
-- [Full Spec](docs/SPEC.md) — complete implementation specification
+- [Architecture](docs/ARCHITECTURE.md)
+- [Audio Quality](docs/AUDIO_QUALITY.md)
+- [Benchmarks](docs/BENCHMARKS.md)
+- [Benchmark Specification](docs/BENCHMARK_SPEC.md)
+- [Quantization Guide](docs/QUANTIZATION.md)
+- [Archived Specs and Reports](docs/specs/)
 
-## Future Work (Experimental)
+## Roadmap
 
-These are research directions, not blocking issues:
-
-- **Performance optimization** — Fused attention kernels, step distillation, streaming DAC decode
-- **Tail pitch investigation** — F0 instability in final ~2s of generated audio (also present in upstream PyTorch)
-- **4-bit quantization** — Currently experimental; DiT blocks are too sensitive at group_size=64. Possible approaches: larger group sizes, MLP-only quantization, or mixed 4/8-bit per-layer policies
+- Further diffusion and decode performance optimization
+- Optional streaming decode path
+- Extended quantization calibration for `mxfp4`/`mixed`
 
 ## License
 
@@ -210,6 +181,6 @@ Model weights and generated audio: [CC-BY-NC-SA-4.0](https://creativecommons.org
 
 This project was developed using an AI-assisted workflow:
 
-- **Spec & Validation:** Claude Opus 4.6 (high reasoning)
-- **Implementation:** GPT-5.3-Codex (high reasoning)
-- **Orchestration:** [@mznoj](https://github.com/mznoj) & [@mattznojassist](https://github.com/mattznojassist) ([OpenClaw](https://openclaw.ai))
+- Spec and validation: Claude Opus 4.6
+- Implementation: GPT-5.3-Codex
+- Orchestration: [@mznoj](https://github.com/mznoj) and [@mattznojassist](https://github.com/mattznojassist) via [OpenClaw](https://openclaw.ai)

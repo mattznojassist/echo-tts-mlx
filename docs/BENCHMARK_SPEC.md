@@ -176,8 +176,8 @@ truncation_factor=0.8, num_steps=32.
 
 | Metric | MLX | CUDA | MPS |
 |---|---|---|---|
-| `peak_memory_mb` | `mx.metal.get_peak_memory() / 1e6` | `torch.cuda.max_memory_allocated() / 1e6` | Not reliably available |
-| `active_memory_mb` | `mx.metal.get_active_memory() / 1e6` | `torch.cuda.memory_allocated() / 1e6` | — |
+| `peak_memory_mb` | `mx.get_peak_memory() / 1e6` | `torch.cuda.max_memory_allocated() / 1e6` | Not reliably available |
+| `active_memory_mb` | `mx.get_active_memory() / 1e6` | `torch.cuda.memory_allocated() / 1e6` | — |
 
 If memory APIs are unavailable for a backend, omit the field (don't report 0).
 

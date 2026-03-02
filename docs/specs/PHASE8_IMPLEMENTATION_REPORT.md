@@ -103,7 +103,7 @@ Both Phase 8 workstreams were implemented end-to-end in requested order:
 - `docs/AUDIO_QUALITY.md` (new)
 - `docs/QUANTIZATION.md` (updated)
 - `pyproject.toml` (dev extras: `librosa`, `matplotlib`)
-- `docs/PHASE8_IMPLEMENTATION_REPORT.md` (new)
+- `docs/specs/PHASE8_IMPLEMENTATION_REPORT.md` (new)
 
 ## Test Results
 

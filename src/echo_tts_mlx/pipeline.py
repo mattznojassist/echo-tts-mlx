@@ -22,7 +22,7 @@ from .utils import save_audio as save_audio_file
 DEFAULT_CONVERTED_WEIGHTS_DIR = Path("weights/converted")
 VALID_QUANTIZE_MODES = {"none", "8bit", "4bit", "mxfp4", "mixed"}
 VALID_TRIM_MODES = {"latent", "energy", "f0"}
-# PLACEHOLDER — update after running truncation sweep
+# Experimental defaults pending calibration sweep with listening tests.
 ADAPTIVE_TRUNCATION: dict[int, float] = {
     100: 0.8,
     150: 0.8,

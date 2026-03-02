@@ -1,6 +1,6 @@
 """Echo-TTS MLX — Diffusion TTS inference on Apple Silicon."""
 
-__version__ = "0.1.0"
+__version__ = "1.0.0"
 
 from .autoencoder import MlxFishS1DAC
 from .config import ModelConfig

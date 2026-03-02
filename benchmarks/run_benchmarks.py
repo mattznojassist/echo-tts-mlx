@@ -188,12 +188,15 @@ class SyncAdapter:
 
     def get_memory_metrics(self) -> dict[str, float]:
         metrics: dict[str, float] = {}
-        metal = getattr(self.mx, "metal", None)
-        if metal is None:
-            return metrics
-
-        get_peak = getattr(metal, "get_peak_memory", None)
-        get_active = getattr(metal, "get_active_memory", None)
+        get_peak = getattr(self.mx, "get_peak_memory", None)
+        get_active = getattr(self.mx, "get_active_memory", None)
+        if not callable(get_peak) or not callable(get_active):
+            metal = getattr(self.mx, "metal", None)
+            if metal is not None:
+                if not callable(get_peak):
+                    get_peak = getattr(metal, "get_peak_memory", None)
+                if not callable(get_active):
+                    get_active = getattr(metal, "get_active_memory", None)
         if callable(get_peak):
             try:
                 metrics["peak_memory_mb"] = float(get_peak() / 1e6)
@@ -207,10 +210,11 @@ class SyncAdapter:
         return metrics
 
     def reset_peak(self) -> None:
-        metal = getattr(self.mx, "metal", None)
-        if metal is None:
-            return
-        fn = getattr(metal, "reset_peak_memory", None)
+        fn = getattr(self.mx, "reset_peak_memory", None)
+        if not callable(fn):
+            metal = getattr(self.mx, "metal", None)
+            if metal is not None:
+                fn = getattr(metal, "reset_peak_memory", None)
         if callable(fn):
             try:
                 fn()
