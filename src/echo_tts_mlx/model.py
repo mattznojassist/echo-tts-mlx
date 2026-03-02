@@ -168,10 +168,9 @@ def _linear(x: Any, weight: Any, mx: Any, bias: Any | None = None) -> Any:
 
 
 def _rms_norm(x: Any, weight: Any, mx: Any, eps: float) -> Any:
-    orig_dtype = x.dtype
-    x = x.astype(mx.float32)
-    norm = 1.0 / mx.sqrt(mx.mean(x * x, axis=-1, keepdims=True) + eps)
-    return (x * norm).astype(orig_dtype) * weight
+    if weight.dtype != x.dtype:
+        weight = weight.astype(x.dtype)
+    return mx.fast.rms_norm(x, weight, eps)
 
 
 def _rms_norm_head(x: Any, weight: Any, mx: Any, eps: float) -> Any:
@@ -205,33 +204,25 @@ def _timestep_embedding(t: Any, dim: int, mx: Any, dtype: Any, theta: float = 10
     return emb
 
 
-def _build_rope(head_dim: int, length: int, dtype: Any, mx: Any, theta: float = 10000.0) -> tuple[Any, Any]:
-    freqs = 1.0 / (theta ** (np.arange(0, head_dim, 2, dtype=np.float32) / head_dim))
-    t = np.arange(length, dtype=np.float32)
-    angles = np.outer(t, freqs)
-    cos = mx.array(np.cos(angles), dtype=dtype)
-    sin = mx.array(np.sin(angles), dtype=dtype)
-    return cos, sin
-
-
-def _apply_rotary(x: Any, cos: Any, sin: Any, mx: Any) -> Any:
+def _apply_rotary(x: Any, mx: Any) -> Any:
     # x: (B, H, T, D)
-    t = int(x.shape[2])
-    d = int(x.shape[3])
-    x1 = x[..., ::2]
-    x2 = x[..., 1::2]
-    cos = mx.reshape(cos[:t], (1, 1, t, d // 2))
-    sin = mx.reshape(sin[:t], (1, 1, t, d // 2))
-    y1 = x1 * cos - x2 * sin
-    y2 = x1 * sin + x2 * cos
-    return mx.reshape(mx.stack([y1, y2], axis=-1), x.shape)
+    return mx.fast.rope(
+        x,
+        dims=int(x.shape[-1]),
+        traditional=True,
+        base=10000.0,
+        scale=1.0,
+        offset=0,
+    )
 
 
-def _apply_half_rotary(x: Any, cos: Any, sin: Any, mx: Any) -> Any:
+def _apply_half_rotary(x: Any, mx: Any) -> Any:
     # x: (B, H, T, D), rotate only first half of heads.
     h = int(x.shape[1])
     h_half = h // 2
-    x_rot = _apply_rotary(x[:, :h_half, :, :], cos, sin, mx)
+    if h_half == 0:
+        return x
+    x_rot = _apply_rotary(x[:, :h_half, :, :], mx)
     return mx.concatenate([x_rot, x[:, h_half:, :, :]], axis=1)
 
 
@@ -285,6 +276,7 @@ class MlxEchoDiT:
         self.head_dim = self.config.model_size // self.config.num_heads
         self.text_head_dim = self.config.text_model_size // self.config.text_num_heads
         self.speaker_head_dim = self.config.speaker_model_size // self.config.speaker_num_heads
+        self._compiled_swiglu = mx.compile(lambda x, w1, w2, w3: _swiglu(x, w1, w2, w3, mx)) if hasattr(mx, "compile") else None
 
     @classmethod
     def from_pretrained(
@@ -500,13 +492,12 @@ class MlxEchoDiT:
 
     def _swiglu_paths(self, x: Any, *, w1_path: str, w2_path: str, w3_path: str) -> Any:
         if self.quantize_mode == "none":
-            return _swiglu(
-                x,
-                self._resolve_path(w1_path).weight,
-                self._resolve_path(w2_path).weight,
-                self._resolve_path(w3_path).weight,
-                self.mx,
-            )
+            w1 = self._resolve_path(w1_path).weight
+            w2 = self._resolve_path(w2_path).weight
+            w3 = self._resolve_path(w3_path).weight
+            if self._compiled_swiglu is not None:
+                return self._compiled_swiglu(x, w1, w2, w3)
+            return _swiglu(x, w1, w2, w3, self.mx)
 
         mx = self.mx
         orig_dtype = x.dtype
@@ -515,6 +506,67 @@ class MlxEchoDiT:
         h3 = self._apply_linear_path(x32, w3_path)
         out = self._apply_linear_path(_silu(h1, mx) * h3, w2_path)
         return out.astype(orig_dtype)
+
+    def _build_self_attention_mask(self, *, t: int, key_mask: Any | None, causal: bool, dtype: Any) -> Any | str | None:
+        mx = self.mx
+        if not causal and key_mask is None:
+            return None
+        if causal and key_mask is None:
+            return "causal"
+
+        mask = mx.zeros((1, 1, t, t), dtype=dtype)
+        if causal:
+            causal_mask = _make_causal_mask(t, dtype, mx)
+            mask = mask + mx.reshape(causal_mask * NEG_INF, (1, 1, t, t))
+
+        if key_mask is not None:
+            b = int(key_mask.shape[0])
+            inv = 1.0 - key_mask.astype(dtype)
+            key_additive = mx.reshape(inv * NEG_INF, (b, 1, 1, t))
+            mask = mask + mx.broadcast_to(key_additive, (b, 1, t, t))
+        return mask
+
+    def _build_joint_attention_mask(
+        self,
+        *,
+        batch: int,
+        t_query: int,
+        t_text: int,
+        t_speaker: int,
+        text_mask: Any | None,
+        speaker_mask: Any | None,
+        dtype: Any,
+    ) -> Any | None:
+        mx = self.mx
+
+        if text_mask is None and speaker_mask is None:
+            return None
+
+        parts: list[Any] = [mx.zeros((batch, 1, t_query, t_query), dtype=dtype)]
+
+        if t_text > 0:
+            if text_mask is None:
+                parts.append(mx.zeros((batch, 1, t_query, t_text), dtype=dtype))
+            else:
+                if int(text_mask.shape[1]) != t_text:
+                    raise ValueError(f"text_mask shape mismatch: expected (_, {t_text}), got {tuple(text_mask.shape)}")
+                inv_text = (1.0 - text_mask.astype(dtype)) * NEG_INF
+                text_additive = mx.reshape(inv_text, (batch, 1, 1, t_text))
+                parts.append(mx.broadcast_to(text_additive, (batch, 1, t_query, t_text)))
+
+        if t_speaker > 0:
+            if speaker_mask is None:
+                parts.append(mx.zeros((batch, 1, t_query, t_speaker), dtype=dtype))
+            else:
+                if int(speaker_mask.shape[1]) != t_speaker:
+                    raise ValueError(
+                        f"speaker_mask shape mismatch: expected (_, {t_speaker}), got {tuple(speaker_mask.shape)}"
+                    )
+                inv_speaker = (1.0 - speaker_mask.astype(dtype)) * NEG_INF
+                speaker_additive = mx.reshape(inv_speaker, (batch, 1, 1, t_speaker))
+                parts.append(mx.broadcast_to(speaker_additive, (batch, 1, t_query, t_speaker)))
+
+        return mx.concatenate(parts, axis=-1)
 
     def _quantize_predicate(self, path: str, module: Any) -> bool:
         parts = [p for p in path.split(".") if p]
@@ -600,26 +652,26 @@ class MlxEchoDiT:
         q = _rms_norm_head(q, self.t(f"{prefix}.q_norm.weight"), mx, self.config.norm_eps)
         k = _rms_norm_head(k, self.t(f"{prefix}.k_norm.weight"), mx, self.config.norm_eps)
 
-        cos, sin = _build_rope(int(q.shape[-1]), int(t), x.dtype, mx)
         if half_rotary:
-            q = _apply_half_rotary(q, cos, sin, mx)
-            k = _apply_half_rotary(k, cos, sin, mx)
+            q = _apply_half_rotary(q, mx)
+            k = _apply_half_rotary(k, mx)
         else:
-            q = _apply_rotary(q, cos, sin, mx)
-            k = _apply_rotary(k, cos, sin, mx)
+            q = _apply_rotary(q, mx)
+            k = _apply_rotary(k, mx)
 
-        scores = mx.matmul(q, mx.transpose(k, (0, 1, 3, 2))) / math.sqrt(int(q.shape[-1]))
-
-        if causal:
-            causal_mask = _make_causal_mask(int(t), scores.dtype, mx)
-            scores = scores + mx.reshape(causal_mask * NEG_INF, (1, 1, t, t))
-
-        if key_mask is not None:
-            inv = 1.0 - key_mask.astype(scores.dtype)
-            scores = scores + mx.reshape(inv * NEG_INF, (b, 1, 1, t))
-
-        attn = mx.softmax(scores, axis=-1)
-        y = mx.matmul(attn, v)
+        mask = self._build_self_attention_mask(
+            t=int(t),
+            key_mask=key_mask,
+            causal=causal,
+            dtype=q.dtype,
+        )
+        y = mx.fast.scaled_dot_product_attention(
+            q,
+            k,
+            v,
+            scale=1.0 / math.sqrt(int(q.shape[-1])),
+            mask=mask,
+        )
         y = _merge_heads(y, mx)
 
         y = y * _sigmoid(self._apply_linear_path(x, f"{prefix}.gate"), mx)
@@ -639,9 +691,10 @@ class MlxEchoDiT:
         kv_speaker: list[tuple[Any, Any]] | None,
         text_mask: Any | None,
         speaker_mask: Any | None,
+        joint_mask: Any | None = None,
     ) -> Any:
         mx = self.mx
-        b, t, _ = x.shape
+        _, t, _ = x.shape
 
         prefix = f"blocks.{layer_idx}.attention"
         q = self._apply_linear_path(x, f"{prefix}.wq")
@@ -655,54 +708,45 @@ class MlxEchoDiT:
         q = _rms_norm_head(q, self.t(f"{prefix}.q_norm.weight"), mx, self.config.norm_eps)
         k = _rms_norm_head(k, self.t(f"{prefix}.k_norm.weight"), mx, self.config.norm_eps)
 
-        cos, sin = _build_rope(self.head_dim, int(t), x.dtype, mx)
-        q = _apply_half_rotary(q, cos, sin, mx)
-        k = _apply_half_rotary(k, cos, sin, mx)
+        q = _apply_half_rotary(q, mx)
+        k = _apply_half_rotary(k, mx)
 
         keys = [k]
         values = [v]
-        spans: list[tuple[str, int]] = [("self", int(t))]
 
         if kv_text is not None:
             k_text, v_text = kv_text[layer_idx]
             keys.append(k_text)
             values.append(v_text)
-            spans.append(("text", int(k_text.shape[2])))
 
         if kv_speaker is not None:
             k_speaker, v_speaker = kv_speaker[layer_idx]
             keys.append(k_speaker)
             values.append(v_speaker)
-            spans.append(("speaker", int(k_speaker.shape[2])))
 
         k_full = mx.concatenate(keys, axis=2)
         v_full = mx.concatenate(values, axis=2)
 
-        scores = mx.matmul(q, mx.transpose(k_full, (0, 1, 3, 2))) / math.sqrt(self.head_dim)
+        if joint_mask is None:
+            t_text = int(kv_text[layer_idx][0].shape[2]) if kv_text is not None else 0
+            t_speaker = int(kv_speaker[layer_idx][0].shape[2]) if kv_speaker is not None else 0
+            joint_mask = self._build_joint_attention_mask(
+                batch=int(x.shape[0]),
+                t_query=int(t),
+                t_text=t_text,
+                t_speaker=t_speaker,
+                text_mask=text_mask,
+                speaker_mask=speaker_mask,
+                dtype=q.dtype,
+            )
 
-        parts: list[Any] = []
-        offset = 0
-
-        self_len = spans[0][1]
-        self_scores = scores[:, :, :, :self_len]
-        parts.append(self_scores)
-        offset += self_len
-
-        for name, length in spans[1:]:
-            part = scores[:, :, :, offset : offset + length]
-            if name == "text" and text_mask is not None:
-                inv = 1.0 - text_mask.astype(scores.dtype)
-                part = part + mx.reshape(inv * NEG_INF, (b, 1, 1, length))
-            if name == "speaker" and speaker_mask is not None:
-                inv = 1.0 - speaker_mask.astype(scores.dtype)
-                part = part + mx.reshape(inv * NEG_INF, (b, 1, 1, length))
-            parts.append(part)
-            offset += length
-
-        scores = mx.concatenate(parts, axis=-1)
-        attn = mx.softmax(scores, axis=-1)
-
-        y = mx.matmul(attn, v_full)
+        y = mx.fast.scaled_dot_product_attention(
+            q,
+            k_full,
+            v_full,
+            scale=1.0 / math.sqrt(self.head_dim),
+            mask=joint_mask,
+        )
         y = _merge_heads(y, mx)
         y = y * _sigmoid(self._apply_linear_path(x, f"{prefix}.gate"), mx)
         y = self._apply_linear_path(y, f"{prefix}.wo")
@@ -954,6 +998,17 @@ class MlxEchoDiT:
         shift, scale, gate = self._cond_vectors(timesteps, b)
         # Keep conditioning in float32 too
         shift, scale, gate = shift.astype(mx.float32), scale.astype(mx.float32), gate.astype(mx.float32)
+        t_text = int(kv_text[0][0].shape[2]) if kv_text is not None else 0
+        t_speaker = int(kv_speaker[0][0].shape[2]) if kv_speaker is not None else 0
+        joint_mask = self._build_joint_attention_mask(
+            batch=b,
+            t_query=t,
+            t_text=t_text,
+            t_speaker=t_speaker,
+            text_mask=text_mask,
+            speaker_mask=speaker_mask,
+            dtype=x.dtype,
+        )
 
         for i in range(self.config.num_layers):
             h, g = self._lowrank_adaln(
@@ -970,6 +1025,7 @@ class MlxEchoDiT:
                 kv_speaker=kv_speaker,
                 text_mask=text_mask,
                 speaker_mask=speaker_mask,
+                joint_mask=joint_mask,
             )
             x = x + g * h
 
