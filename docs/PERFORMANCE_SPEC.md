@@ -51,13 +51,15 @@ This is a fused Metal kernel that:
 
 ### Challenges
 
-1. **Joint attention masking:** `_joint_attention` slices the score matrix into spans (self, text, speaker) and applies different masks per span. `mx.fast.scaled_dot_product_attention` accepts a single mask tensor. Need to pre-build a combined `(B, H, T_q, T_kv)` or `(B, 1, T_q, T_kv)` boolean/additive mask that encodes all spans.
+1. **Joint attention masking:** `_joint_attention` slices the score matrix into spans (self, text, speaker) and applies different masks per span. `mx.fast.scaled_dot_product_attention` accepts a single mask tensor. Need to pre-build a combined `(B, 1, T_q, T_kv)` additive mask that encodes all spans. **Important:** With 3× CFG batching, the masks differ per batch element — text is zeroed in batch[1], speaker is zeroed in batch[2]. The mask must be `(B, 1, T_q, T_kv)`, not `(1, 1, T_q, T_kv)`.
 
-2. **Encoder self-attention:** `_self_attention` has optional causal masking and key masking. Can pass `mask="causal"` string or pre-built mask.
+2. **Encoder self-attention:** `_self_attention` has optional causal masking and key masking. Can pass `mask="causal"` string for the pure-causal case; combined causal+key requires a pre-built additive mask.
 
 3. **Gate mechanism:** Post-attention `y = y * sigmoid(gate(x))` is outside the fused kernel. This is fine — it's a cheap element-wise op.
 
 4. **RoPE interaction:** RoPE is applied to Q and K before attention. The fused SDPA doesn't include RoPE — keep the existing RoPE application, feed rotated Q/K into SDPA.
+
+5. **Mask caching:** The joint attention mask is identical across all 24 DiT blocks within a diffusion step (same spans, same text/speaker masks). Build the mask **once per step** in the `forward` method and pass it to each `forward_step` call. Currently each block recomputes the mask implicitly via score slicing.
 
 ### Implementation Plan
 
@@ -95,26 +97,38 @@ def _joint_attention(self, x, *, layer_idx, kv_text, kv_speaker, text_mask, spea
 ### Mask Builder
 
 ```python
-def _build_joint_mask(self, t_q, spans, text_mask, speaker_mask):
+def _build_joint_mask(self, b, t_q, spans, text_mask, speaker_mask):
     """Build additive attention mask for joint attention.
     
     Returns: (B, 1, T_q, T_kv) float16 tensor where 0.0 = attend, -inf = ignore.
+    
+    With 3× CFG batch, masks differ per batch element:
+      batch[0] = conditioned (text + speaker active)
+      batch[1] = uncond text (text zeroed)
+      batch[2] = uncond speaker (speaker zeroed)
+    The text_mask and speaker_mask are already (B, T) with this CFG
+    replication applied upstream by the sampler.
     """
     mx = self.mx
     parts = []
     for name, length in spans:
         if name == "self":
-            parts.append(mx.zeros((1, 1, t_q, length), dtype=mx.float16))
+            parts.append(mx.zeros((b, 1, t_q, length), dtype=mx.float16))
         elif name == "text" and text_mask is not None:
+            # text_mask: (B, T_text) → (B, 1, 1, T_text) → broadcast to (B, 1, T_q, T_text)
             inv = (1.0 - text_mask.astype(mx.float16)) * NEG_INF
-            parts.append(mx.broadcast_to(mx.reshape(inv, (-1, 1, 1, length)), (1, 1, t_q, length)))
+            part = mx.reshape(inv, (b, 1, 1, length))
+            parts.append(mx.broadcast_to(part, (b, 1, t_q, length)))
         elif name == "speaker" and speaker_mask is not None:
             inv = (1.0 - speaker_mask.astype(mx.float16)) * NEG_INF
-            parts.append(mx.broadcast_to(mx.reshape(inv, (-1, 1, 1, length)), (1, 1, t_q, length)))
+            part = mx.reshape(inv, (b, 1, 1, length))
+            parts.append(mx.broadcast_to(part, (b, 1, t_q, length)))
         else:
-            parts.append(mx.zeros((1, 1, t_q, length), dtype=mx.float16))
+            parts.append(mx.zeros((b, 1, t_q, length), dtype=mx.float16))
     return mx.concatenate(parts, axis=-1)
 ```
+
+> **Note:** This mask is invariant across blocks within a step. Build it once in `forward()` and pass it to all 24 `forward_step()` calls.
 
 ### Parity Gate
 
@@ -153,18 +167,33 @@ def _apply_rope(x, dims, offset=0, traditional=False):
 
 ### Challenges
 
-1. **Half-rotary RoPE:** Echo-TTS applies RoPE to only the first half of head dimensions in DiT blocks (`_apply_half_rotary`). Check if `mx.fast.rope` supports a `dims` parameter to rotate only a subset. If not, split-apply-concat.
+1. **Half-rotary RoPE is head-split, not dim-split:** `_apply_half_rotary` rotates the **first half of heads** (axis=1), leaving the second half unrotated. This is NOT the same as `mx.fast.rope(dims=head_dim//2)`, which would rotate half the dimensions of ALL heads. The correct approach:
+   ```python
+   # Split on head axis, apply full rope to first half, concat
+   h_half = num_heads // 2
+   q_rot = mx.fast.rope(q[:, :h_half, :, :], dims=head_dim,
+                         traditional=True, base=10000.0, scale=1.0, offset=0)
+   q = mx.concatenate([q_rot, q[:, h_half:, :, :]], axis=1)
+   ```
+   This still requires a split+concat, but the rotation itself uses the fused kernel.
 
-2. **Per-head RMS norm:** `_rms_norm_head` operates on `(B, H, T, D)` with per-head weights `(H, D)`. `mx.fast.rms_norm` expects `(*, D)` with weight `(D,)`. May need to reshape to `(B*H*T, D)`, apply, reshape back — or keep manual if the reshape overhead exceeds the fusion benefit.
+2. **RoPE style is traditional:** Current code uses `x[..., ::2]` / `x[..., 1::2]` (consecutive pair rotation), which corresponds to `traditional=True` in `mx.fast.rope`.
 
-3. **float32 upcast:** Current `_rms_norm` upcasts to float32 for numerical stability. Verify `mx.fast.rms_norm` handles this internally.
+3. **RoPE frequency recomputation:** `_build_rope` currently recomputes cos/sin from numpy on every attention call. `mx.fast.rope` eliminates this entirely — it computes frequencies internally from `base` and `dims`. This removes redundant numpy→MLX conversions.
+
+4. **Per-head RMS norm:** `_rms_norm_head` operates on `(B, H, T, D)` with per-head weights `(H, D)`. `mx.fast.rms_norm` expects `(*, D)` with weight `(D,)` — incompatible shapes. Options:
+   - Reshape to `(B*H, T, D)` with `H` separate norm calls (overhead may exceed benefit)
+   - Keep manual implementation (it's not a bottleneck — called 2× per encoder block, encoders are <5% of wall time)
+   - **Recommendation:** Keep `_rms_norm_head` manual.
+
+5. **float32 upcast:** `mx.fast.rms_norm` docs state "softmax is performed in float32" for SDPA but don't explicitly state rms_norm precision. Need to verify experimentally that `mx.fast.rms_norm` on float16 input matches our manual float32-upcast implementation to within tolerance.
 
 ### Implementation Plan
 
-- Replace `_rms_norm` with `mx.fast.rms_norm` (drop-in for the `(B, T, D)` case)
-- Replace `_build_rope` + `_apply_rotary` with `mx.fast.rope` for full-rotary case (encoder self-attention)
-- For `_apply_half_rotary`, benchmark both approaches: `mx.fast.rope(dims=head_dim//2)` vs current manual split
-- Keep `_rms_norm_head` manual unless profiling shows it's a bottleneck
+- Replace `_rms_norm` with `mx.fast.rms_norm` (drop-in for the `(B, T, D)` case used in DiT blocks)
+- Replace `_build_rope` + `_apply_rotary` with `mx.fast.rope(traditional=True, base=10000.0)` for full-rotary case (encoder self-attention)
+- For `_apply_half_rotary`, use head-split + `mx.fast.rope` + concat (as shown above)
+- Keep `_rms_norm_head` manual (per-head norm in encoders, not a bottleneck)
 
 ### Parity Gate
 
@@ -200,18 +229,25 @@ def _compiled_dit_block(self, x, t_emb, cond, *, layer_idx, kv_text, kv_speaker,
 
 ### Challenges
 
-1. **Dynamic shapes:** `mx.compile` works best with fixed shapes. The first call traces and compiles; subsequent calls with the same shapes reuse the compiled graph. Different sequence lengths trigger recompilation. For benchmarks this is fine (fixed shapes), but variable-length generation will recompile per unique shape.
+1. **Dynamic shapes:** `mx.compile` works best with fixed shapes. The first call traces and compiles; subsequent calls with the same shapes reuse the compiled graph. Different sequence lengths trigger recompilation. During generation, sequence length is fixed (set by `--seq-length`), so all 32 steps × 24 blocks reuse the same trace. Only different runs with different `seq_length` trigger recompilation.
 
-2. **Control flow:** `mx.compile` doesn't support Python control flow that depends on tensor values. Our code has `if cfg_active:` which depends on a Python float — this is fine (resolved before compilation). But any tensor-dependent branching inside the compiled region will fail.
+2. **Control flow:** `mx.compile` doesn't support Python control flow that depends on tensor values. Our code has `if cfg_active:` which depends on a Python float — this is fine (resolved before tracing). But any tensor-dependent branching inside the compiled region will fail.
 
-3. **Module tree access:** Compiled functions need all parameters passed explicitly or captured. With the `nn.Module` tree, `self.tree` references should work since `mx.compile` captures module state.
+3. **Module tree access:** Compiled functions capture `self.tree` references during tracing. Since weights don't change during inference, this is safe. The `_resolve_path` calls happen during tracing and are baked into the compiled graph.
+
+4. **Quantized linear layers:** When quantized, `nn.QuantizedLinear.__call__` internally dequantizes + matmuls. `mx.compile` should trace through this since it's all MLX ops, but verify that:
+   - The compiled graph correctly handles the quantized weight format
+   - No performance regression vs uncompiled quantized path (dequantization may not fuse well)
+
+5. **SwiGLU float32 upcast:** `_swiglu` currently upcasts to float32 to avoid fp16 overflow in the 5888-dim intermediate space. Any compiled version must preserve this upcast. Verify that `mx.compile` doesn't optimize away the dtype conversions.
 
 ### Implementation Plan
 
-- Start with `@mx.compile` on `_swiglu_paths` (simplest, no control flow)
-- Profile, verify speedup
-- Extend to `forward_step` if shapes are stable
+- Start with `@mx.compile` on `_swiglu_paths` (simplest, no control flow, fixed shapes)
+- Profile, verify speedup for both `quantize=none` and `quantize=8bit`
+- Extend to `forward_step` if shapes are stable — **but exclude `_joint_attention`** initially (complex mask logic)
 - Do NOT compile the outer sampler loop (has Python control flow)
+- If quantized compile shows regression, gate compilation on `self.quantize_mode == "none"`
 
 ### Parity Gate
 
@@ -253,11 +289,32 @@ Step reduction is a quality/speed trade-off. No retraining needed — Euler samp
 - **8 steps:** Noticeable smoothing, still intelligible and speaker-preserving
 - **4 steps:** Useful for quick previews only
 
+### CLI Changes
+
+```bash
+# New --preset flag (sugar for --steps + --truncation-factor)
+echo-tts-mlx generate --text "Hello" --preset balanced --output out.wav
+
+# Explicit steps still works (--preset overrides if both given)
+echo-tts-mlx generate --text "Hello" --steps 16 --output out.wav
+```
+
+The preset dict lives in `pipeline.py` and is resolved in `cli.py` before calling `generate()`. The benchmark runner already supports `--steps` — no changes needed there.
+
 ### Validation
 
 - Generate at each preset, compute MCD vs 32-step baseline
 - Tier 3 cases at each preset
-- Document quality/speed trade-off table
+- Document quality/speed trade-off table:
+
+| Preset | Steps | Est. Time (max, 8-bit) | Quality |
+|---|---|---|---|
+| quality | 32 | 66.9s (baseline) | Best |
+| balanced | 16 | ~33s | Minor prosody loss |
+| fast | 8 | ~17s | Noticeable smoothing |
+| draft | 4 | ~8s | Preview only |
+
+> **Note:** These time estimates assume no other optimizations. With Flash Attention + mx.fast ops, "balanced" would be ~8–10s.
 
 ---
 
@@ -310,23 +367,56 @@ Done:                             [DAC decode chunk 320-640 ~]  [remaining chunk
 - Medium: 31.9s → **~6.9s** (RT factor ~2.0×)
 - Short: 10.1s → **~2.2s** (RT factor ~0.4×)
 
+> **Caveat:** Speedups are not perfectly multiplicative. Flash Attention and `mx.compile` both reduce memory bandwidth pressure — once Flash Attention eliminates the attention bottleneck, `mx.compile` may see diminished returns on the attention path (though it still helps MLP/AdaLN). Conservative estimate: **3–4× combined** rather than 4.6×. Step reduction is the only optimization that compounds independently (it's purely algorithmic).
+
 ---
+
+## Pre-Optimization Baseline
+
+Before any Phase 7 code changes, capture reference outputs for regression testing:
+
+```bash
+# Save deterministic latent output at each precision for parity checks
+python -c "
+import mlx.core as mx
+from echo_tts_mlx.pipeline import EchoTTS
+import numpy as np
+
+for mode in ['none', '8bit']:
+    model = EchoTTS.from_pretrained('weights/converted', dtype='float16', quantize=mode)
+    latents = model.generate_latents(text='[S1] Hello world.', num_steps=4, seed=42, sequence_length=16)
+    mx.eval(latents)
+    np.save(f'logs/baseline_latents_{mode}.npy', np.array(latents))
+    print(f'{mode}: saved {np.array(latents).shape}')
+"
+```
+
+These `.npy` files serve as the regression reference for parity gates.
 
 ## Benchmark Plan
 
 Each optimization gets its own benchmark comparison:
 
 ```bash
-# Baseline (current)
-python -m benchmarks.run_benchmarks --tier 1 --quantize 8bit --output bench_baseline.json
+# Baseline (current, run once before any changes)
+python -m benchmarks.run_benchmarks --tier 1 --quantize 8bit --output logs/bench_phase7_baseline.json
+python -m benchmarks.run_benchmarks --tier 3 --quantize 8bit --output logs/bench_phase7_baseline_tier3.json
 
-# After Flash Attention
-python -m benchmarks.run_benchmarks --tier 1 --quantize 8bit --output bench_flash_attn.json
-python -m benchmarks.compare bench_baseline.json bench_flash_attn.json
+# After Flash Attention (Opt 1)
+python -m benchmarks.run_benchmarks --tier 1 --quantize 8bit --output logs/bench_opt1_flash.json
+python -m benchmarks.compare logs/bench_phase7_baseline.json logs/bench_opt1_flash.json
 
-# After all P0+P1
-python -m benchmarks.run_benchmarks --tier 1 --quantize 8bit --output bench_p0p1.json
-python -m benchmarks.run_benchmarks --tier 3 --quantize 8bit --steps 16 --output bench_p0p1_balanced.json
+# After mx.fast.rms_norm + rope (Opt 2)
+python -m benchmarks.run_benchmarks --tier 1 --quantize 8bit --output logs/bench_opt2_fast_ops.json
+python -m benchmarks.compare logs/bench_opt1_flash.json logs/bench_opt2_fast_ops.json
+
+# After mx.compile (Opt 3)
+python -m benchmarks.run_benchmarks --tier 1 --quantize 8bit --output logs/bench_opt3_compile.json
+
+# Full end-to-end with presets (Opt 4)
+python -m benchmarks.run_benchmarks --tier 3 --quantize 8bit --output logs/bench_final_32step.json
+python -m benchmarks.run_benchmarks --tier 3 --quantize 8bit --steps 16 --output logs/bench_final_16step.json
+python -m benchmarks.compare logs/bench_phase7_baseline_tier3.json logs/bench_final_32step.json
 ```
 
 ---
