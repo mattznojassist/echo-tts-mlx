@@ -1197,7 +1197,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT, help="Output JSON path")
     parser.add_argument("--weights", type=Path, default=Path("weights/converted"), help="Converted weights directory")
     parser.add_argument("--dtype", choices=["float16", "float32"], default="float16", help="Inference dtype")
-    parser.add_argument("--quantize", choices=["none", "8bit", "4bit"], default="none", help="Quantization mode")
+    parser.add_argument("--quantize", choices=["none", "8bit", "4bit", "mxfp4", "mixed"], default="none", help="Quantization mode")
     parser.add_argument("--warmup", type=int, default=DEFAULT_WARMUP, help="Warmup runs for non-cold benchmarks")
     parser.add_argument(
         "--runs",
