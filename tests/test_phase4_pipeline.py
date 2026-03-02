@@ -8,6 +8,7 @@ import sys
 import numpy as np
 import pytest
 
+from echo_tts_mlx.pipeline import resolve_quality_preset
 from echo_tts_mlx.sampler import build_timestep_schedule, find_flattening_point
 
 
@@ -85,6 +86,12 @@ def test_phase4_flattening_heuristic_detects_tail() -> None:
     latents = np.concatenate([active, flat], axis=0)
     idx = find_flattening_point(latents, window_size=10, std_threshold=0.01, mean_threshold=0.05)
     assert idx == 20
+
+
+def test_phase4_quality_preset_values() -> None:
+    steps, trunc = resolve_quality_preset("balanced")
+    assert steps == 16
+    assert trunc == pytest.approx(0.7)
 
 
 @pytest.mark.skipif(not HAS_CONVERTED, reason="converted weights not present")

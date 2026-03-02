@@ -9,7 +9,7 @@ import sys
 import time
 
 from .config import load_model_config
-from .pipeline import EchoTTS
+from .pipeline import QUALITY_PRESETS, EchoTTS, resolve_quality_preset
 from .utils import duration_seconds, load_audio, peak_amplitude
 
 
@@ -24,6 +24,12 @@ def build_parser() -> argparse.ArgumentParser:
     generate.add_argument("--speaker", type=Path, default=None, help="Optional speaker reference audio path")
     generate.add_argument("--output", type=Path, required=True, help="Output WAV path")
     generate.add_argument("--weights", type=Path, default=Path("weights/converted"), help="Converted weights directory")
+    generate.add_argument(
+        "--preset",
+        choices=tuple(QUALITY_PRESETS.keys()),
+        default=None,
+        help="Quality preset (overrides --steps and --truncation-factor)",
+    )
     generate.add_argument("--steps", type=int, default=40, help="Diffusion steps")
     generate.add_argument("--cfg-text", type=float, default=3.0, help="Text guidance scale")
     generate.add_argument("--cfg-speaker", type=float, default=8.0, help="Speaker guidance scale")
@@ -93,11 +99,16 @@ def _run_info(weights_dir: Path) -> int:
 def _run_generate(args: argparse.Namespace) -> int:
     if args.force_speaker and args.speaker is None:
         raise ValueError("--force-speaker requires --speaker.")
-    if args.steps < 1:
+    steps = int(args.steps)
+    truncation_factor = args.truncation_factor
+    if args.preset is not None:
+        steps, truncation_factor = resolve_quality_preset(args.preset)
+
+    if steps < 1:
         raise ValueError("--steps must be >= 1.")
     if args.max_length < 1:
         raise ValueError("--max-length must be >= 1.")
-    if args.truncation_factor is not None and not (0.0 <= args.truncation_factor <= 1.0):
+    if truncation_factor is not None and not (0.0 <= truncation_factor <= 1.0):
         raise ValueError("--truncation-factor must be between 0.0 and 1.0.")
 
     model = EchoTTS.from_pretrained(
@@ -119,7 +130,7 @@ def _run_generate(args: argparse.Namespace) -> int:
     if args.verbose:
         from tqdm import tqdm
 
-        progress_bar = tqdm(total=args.steps, desc="Diffusion", unit="step")
+        progress_bar = tqdm(total=steps, desc="Diffusion", unit="step")
 
         def _on_step(done: int, total: int, _t: float, _cfg_active: bool) -> None:
             if progress_bar is not None:
@@ -135,10 +146,10 @@ def _run_generate(args: argparse.Namespace) -> int:
         speaker_audio=speaker_audio,
         sequence_length=args.max_length,
         seed=args.seed,
-        num_steps=args.steps,
+        num_steps=steps,
         cfg_scale_text=args.cfg_text,
         cfg_scale_speaker=args.cfg_speaker,
-        truncation_factor=args.truncation_factor,
+        truncation_factor=truncation_factor,
         speaker_kv_scale=(float(args.speaker_scale) if args.force_speaker else None),
         trim_latents=not bool(args.no_trim),
         progress_callback=progress_callback,

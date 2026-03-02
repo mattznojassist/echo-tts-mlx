@@ -97,6 +97,54 @@ def test_generate_requires_speaker_with_force_flag(capsys: pytest.CaptureFixture
     assert "requires --speaker" in captured.err
 
 
+def test_generate_preset_overrides_steps_and_truncation(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: dict[str, float | int] = {}
+
+    class _FakePipeline:
+        class _Cfg:
+            sample_rate = 44100
+
+        config = _Cfg()
+
+        def generate(self, **kwargs):
+            seen["num_steps"] = int(kwargs["num_steps"])
+            seen["truncation_factor"] = float(kwargs["truncation_factor"])
+            return np.ones((44100,), dtype=np.float32) * 0.1
+
+        def save_audio(self, _audio, output_path: Path):
+            output_path.write_bytes(b"RIFF")
+            return output_path
+
+    def _fake_from_pretrained(_weights, *, dtype: str = "float16", quantize: str = "none"):
+        return _FakePipeline()
+
+    monkeypatch.setattr("echo_tts_mlx.cli.EchoTTS.from_pretrained", _fake_from_pretrained)
+
+    rc = main(
+        [
+            "generate",
+            "--text",
+            "hello",
+            "--output",
+            str(tmp_path / "tmp.wav"),
+            "--preset",
+            "balanced",
+            "--steps",
+            "99",
+            "--truncation-factor",
+            "0.1",
+        ]
+    )
+    _ = capsys.readouterr()
+    assert rc == 0
+    assert seen["num_steps"] == 16
+    assert seen["truncation_factor"] == pytest.approx(0.7)
+
+
 @pytest.mark.skipif(not HAS_CONVERTED, reason="converted weights not present")
 @pytest.mark.skipif(not HAS_MLX, reason="mlx not installed or runtime unavailable")
 def test_phase5_cli_generate_gate_deterministic_and_valid(tmp_path: Path) -> None:

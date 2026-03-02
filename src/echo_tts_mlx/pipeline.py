@@ -21,6 +21,12 @@ from .utils import save_audio as save_audio_file
 
 DEFAULT_CONVERTED_WEIGHTS_DIR = Path("weights/converted")
 VALID_QUANTIZE_MODES = {"none", "8bit", "4bit"}
+QUALITY_PRESETS: dict[str, dict[str, float | int | None]] = {
+    "quality": {"num_steps": 32, "truncation_factor": 0.8},
+    "balanced": {"num_steps": 16, "truncation_factor": 0.7},
+    "fast": {"num_steps": 8, "truncation_factor": 0.6},
+    "draft": {"num_steps": 4, "truncation_factor": 0.5},
+}
 
 
 def _require_mlx():
@@ -39,6 +45,16 @@ def _validate_quantize_mode(mode: str) -> str:
     if normalized not in VALID_QUANTIZE_MODES:
         raise ValueError(f"Invalid quantize mode '{mode}'. Expected one of: none, 8bit, 4bit.")
     return normalized
+
+
+def resolve_quality_preset(name: str) -> tuple[int, float | None]:
+    key = str(name).strip().lower()
+    if key not in QUALITY_PRESETS:
+        valid = ", ".join(sorted(QUALITY_PRESETS))
+        raise ValueError(f"Invalid preset '{name}'. Expected one of: {valid}.")
+    cfg = QUALITY_PRESETS[key]
+    truncation = cfg["truncation_factor"]
+    return int(cfg["num_steps"]), (None if truncation is None else float(truncation))
 
 
 class EchoTTS:
