@@ -27,6 +27,7 @@ weights/
 # Test fixtures (generated)
 fixtures/*.npy
 
-# Logs
+# Logs & implementation artifacts
 *.log
 .coverage
+logs/

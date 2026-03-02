@@ -4,7 +4,7 @@
 
 An MLX port of [Echo-TTS](https://github.com/jordandare/echo-tts) — a diffusion-based multi-speaker text-to-speech model. Generates high-quality 44.1 kHz speech from text, optionally cloning a speaker from a reference audio clip.
 
-**Status:** ✅ Functional (v0.1.0) — 8-bit quantization supported, 4-bit experimental
+**Status:** ✅ Complete (v1.0.0) — full-featured MLX inference with 8-bit quantization
 
 ## Features
 
@@ -95,7 +95,7 @@ model.save_audio(audio, "out.wav")
 
 ## Benchmarks
 
-Baseline results on Mac mini (M4, 16GB, MLX 0.31.0, float16). Full results in [`BENCHMARK_RESULTS_MAC_MINI.md`](BENCHMARK_RESULTS_MAC_MINI.md).
+Baseline results on Mac mini (M4, 16GB, MLX 0.31.0, float16). Full results in [`docs/BENCHMARK_RESULTS_MAC_MINI.md`](docs/BENCHMARK_RESULTS_MAC_MINI.md).
 
 ### Component Latency (Tier 1)
 
@@ -178,11 +178,21 @@ pytest
 pytest --cov=src/echo_tts_mlx --cov-report=term-missing
 ```
 
-## Roadmap
+## Documentation
 
-- [x] **Quantization** — Runtime and saved-checkpoint quantization via `mlx.nn.quantize()`. **8-bit supported** (34% memory savings, minor quality loss). **4-bit experimental** (48% memory savings, significant quality degradation in DiT blocks)
-- [ ] **Performance optimization** — Fused attention kernels, step distillation, streaming DAC decode
-- [ ] **Tail pitch fix** — Investigate F0 instability in final 2s of generated audio
+- [Architecture](docs/ARCHITECTURE.md) — pipeline overview, model structure, weight format
+- [Quantization Guide](docs/QUANTIZATION.md) — usage, quality measurements, what gets quantized
+- [Benchmark Spec](docs/BENCHMARK_SPEC.md) — benchmark methodology and tier definitions
+- [Benchmark Results](docs/BENCHMARK_RESULTS_MAC_MINI.md) — baseline Mac mini M4 results
+- [Full Spec](docs/SPEC.md) — complete implementation specification
+
+## Future Work (Experimental)
+
+These are research directions, not blocking issues:
+
+- **Performance optimization** — Fused attention kernels, step distillation, streaming DAC decode
+- **Tail pitch investigation** — F0 instability in final ~2s of generated audio (also present in upstream PyTorch)
+- **4-bit quantization** — Currently experimental; DiT blocks are too sensitive at group_size=64. Possible approaches: larger group sizes, MLP-only quantization, or mixed 4/8-bit per-layer policies
 
 ## License
 
