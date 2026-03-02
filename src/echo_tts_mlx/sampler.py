@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+import importlib
 
 import numpy as np
 
@@ -102,3 +103,250 @@ def find_flattening_point(
         if float(window.std()) < std_threshold and abs(float(window.mean())) < mean_threshold:
             return i
     return int(latents.shape[0])
+
+
+def _energy_rms_windows(audio: np.ndarray, *, energy_hop_samples: int) -> tuple[np.ndarray, np.ndarray]:
+    if energy_hop_samples <= 0:
+        raise ValueError(f"energy_hop_samples must be > 0, got {energy_hop_samples}")
+
+    x = np.asarray(audio, dtype=np.float32).reshape(-1)
+    if x.size == 0:
+        return np.zeros((0,), dtype=np.float32), np.zeros((0,), dtype=np.int32)
+
+    starts = np.arange(0, x.size, energy_hop_samples, dtype=np.int32)
+    rms = np.zeros((starts.shape[0],), dtype=np.float32)
+    for i, start in enumerate(starts):
+        window = x[start : start + energy_hop_samples]
+        if window.size == 0:
+            continue
+        rms[i] = float(np.sqrt(np.mean(window * window)))
+    return rms, starts
+
+
+def _find_energy_drop_point(
+    *,
+    audio: np.ndarray,
+    ae_downsample_factor: int,
+    energy_threshold_db: float,
+    energy_hop_samples: int,
+) -> int | None:
+    rms, starts = _energy_rms_windows(audio, energy_hop_samples=energy_hop_samples)
+    if rms.size == 0:
+        return None
+
+    peak_rms = float(np.max(rms))
+    if peak_rms <= 0.0:
+        return 0
+
+    threshold_linear = peak_rms * (10.0 ** (float(energy_threshold_db) / 20.0))
+    below = np.nonzero(rms <= threshold_linear)[0]
+    if below.size == 0:
+        return None
+    start_sample = int(starts[int(below[0])])
+    return max(0, int(start_sample // ae_downsample_factor))
+
+
+def _analyze_f0_variance(
+    *,
+    audio: np.ndarray,
+    sample_rate: int,
+    ae_downsample_factor: int,
+    f0_fmin: float,
+    f0_fmax: float,
+    f0_variance_window_s: float,
+    f0_variance_hop_s: float,
+    f0_variance_ratio_threshold: float,
+    min_voiced_ratio: float,
+) -> dict[str, float | int | None | np.ndarray]:
+    librosa = importlib.import_module("librosa")
+
+    x = np.asarray(audio, dtype=np.float32).reshape(-1)
+    if x.size == 0:
+        return {
+            "f0_hz": np.zeros((0,), dtype=np.float32),
+            "f0_times_s": np.zeros((0,), dtype=np.float32),
+            "window_centers_s": np.zeros((0,), dtype=np.float32),
+            "window_variances": np.zeros((0,), dtype=np.float32),
+            "tail_to_body_ratio": float("nan"),
+            "onset_window_time_s": None,
+            "onset_latent_frame": None,
+        }
+
+    hop_length = 256
+    f0_hz, _, _ = librosa.pyin(
+        x,
+        fmin=float(f0_fmin),
+        fmax=float(f0_fmax),
+        sr=int(sample_rate),
+        hop_length=hop_length,
+    )
+    f0_hz = np.asarray(f0_hz, dtype=np.float32)
+    f0_times = (np.arange(f0_hz.shape[0], dtype=np.float32) * float(hop_length)) / float(sample_rate)
+
+    window_frames = max(1, int(round(float(f0_variance_window_s) * float(sample_rate) / float(hop_length))))
+    hop_frames = max(1, int(round(float(f0_variance_hop_s) * float(sample_rate) / float(hop_length))))
+
+    centers: list[float] = []
+    variances: list[float] = []
+    for start in range(0, max(f0_hz.shape[0] - window_frames + 1, 0), hop_frames):
+        end = start + window_frames
+        window = f0_hz[start:end]
+        voiced = np.isfinite(window)
+        voiced_ratio = float(np.mean(voiced)) if voiced.size > 0 else 0.0
+        if voiced_ratio < float(min_voiced_ratio):
+            continue
+        voiced_f0 = window[voiced]
+        if voiced_f0.size == 0:
+            continue
+        centers.append(float((start + window_frames // 2) * hop_length / sample_rate))
+        variances.append(float(np.var(voiced_f0)))
+
+    centers_arr = np.asarray(centers, dtype=np.float32)
+    variances_arr = np.asarray(variances, dtype=np.float32)
+    if variances_arr.size == 0:
+        return {
+            "f0_hz": f0_hz,
+            "f0_times_s": f0_times,
+            "window_centers_s": centers_arr,
+            "window_variances": variances_arr,
+            "tail_to_body_ratio": float("nan"),
+            "onset_window_time_s": None,
+            "onset_latent_frame": None,
+        }
+
+    duration_s = float(x.size) / float(sample_rate)
+    tail_start_s = max(0.0, duration_s - float(f0_variance_window_s))
+    tail_mask = centers_arr >= tail_start_s
+    body_mask = ~tail_mask
+    body_vals = variances_arr[body_mask]
+    if body_vals.size == 0:
+        body_vals = variances_arr
+    body_median = float(np.median(body_vals)) if body_vals.size > 0 else float("nan")
+
+    tail_vals = variances_arr[tail_mask]
+    if tail_vals.size == 0:
+        tail_vals = variances_arr[-1:]
+    tail_var = float(np.median(tail_vals)) if tail_vals.size > 0 else float("nan")
+
+    if body_median > 0.0 and np.isfinite(body_median) and np.isfinite(tail_var):
+        tail_ratio = tail_var / body_median
+    else:
+        tail_ratio = float("nan")
+
+    onset_time: float | None = None
+    onset_latent_frame: int | None = None
+    if body_median > 0.0 and np.isfinite(body_median):
+        exceed = np.nonzero(variances_arr > (float(f0_variance_ratio_threshold) * body_median))[0]
+        if exceed.size > 0:
+            onset_time = float(centers_arr[int(exceed[0])])
+            onset_latent_frame = int(max(0.0, onset_time * float(sample_rate) / float(ae_downsample_factor)))
+
+    return {
+        "f0_hz": f0_hz,
+        "f0_times_s": f0_times,
+        "window_centers_s": centers_arr,
+        "window_variances": variances_arr,
+        "tail_to_body_ratio": tail_ratio,
+        "onset_window_time_s": onset_time,
+        "onset_latent_frame": onset_latent_frame,
+    }
+
+
+def analyze_tail_pitch(
+    *,
+    audio: np.ndarray,
+    sample_rate: int = 44100,
+    ae_downsample_factor: int = 2048,
+    f0_fmin: float = 50.0,
+    f0_fmax: float = 500.0,
+    f0_variance_window_s: float = 2.0,
+    f0_variance_hop_s: float = 0.5,
+    f0_variance_ratio_threshold: float = 2.0,
+    min_voiced_ratio: float = 0.3,
+) -> dict[str, float | int | None | np.ndarray]:
+    """Compute F0 variance diagnostics for tail-pitch instability analysis."""
+    try:
+        return _analyze_f0_variance(
+            audio=audio,
+            sample_rate=sample_rate,
+            ae_downsample_factor=ae_downsample_factor,
+            f0_fmin=f0_fmin,
+            f0_fmax=f0_fmax,
+            f0_variance_window_s=f0_variance_window_s,
+            f0_variance_hop_s=f0_variance_hop_s,
+            f0_variance_ratio_threshold=f0_variance_ratio_threshold,
+            min_voiced_ratio=min_voiced_ratio,
+        )
+    except ImportError as exc:
+        raise ImportError("librosa is required for F0 analysis. Install with `pip install librosa`.") from exc
+
+
+def find_content_boundary(
+    latents: np.ndarray,
+    audio: np.ndarray,
+    sample_rate: int = 44100,
+    ae_downsample_factor: int = 2048,
+    *,
+    latent_window: int = 20,
+    latent_std_threshold: float = 0.05,
+    latent_mean_threshold: float = 0.1,
+    energy_enabled: bool = False,
+    energy_threshold_db: float = -40.0,
+    energy_hop_samples: int = 2048,
+    f0_enabled: bool = False,
+    f0_fmin: float = 50.0,
+    f0_fmax: float = 500.0,
+    f0_variance_window_s: float = 2.0,
+    f0_variance_hop_s: float = 0.5,
+    f0_variance_ratio_threshold: float = 2.0,
+    min_voiced_ratio: float = 0.3,
+    min_retained_ratio: float = 0.5,
+) -> int:
+    """Find a trim boundary from latent, audio-energy, and optional F0 instability signals."""
+    lat = np.asarray(latents, dtype=np.float32)
+    if lat.ndim != 2:
+        raise ValueError(f"Expected latents shape (T, 80), got {tuple(lat.shape)}")
+
+    latent_boundary = find_flattening_point(
+        lat,
+        window_size=latent_window,
+        std_threshold=latent_std_threshold,
+        mean_threshold=latent_mean_threshold,
+    )
+    candidates = [int(latent_boundary)]
+
+    if energy_enabled:
+        energy_boundary = _find_energy_drop_point(
+            audio=np.asarray(audio, dtype=np.float32).reshape(-1),
+            ae_downsample_factor=ae_downsample_factor,
+            energy_threshold_db=energy_threshold_db,
+            energy_hop_samples=energy_hop_samples,
+        )
+        if energy_boundary is not None:
+            candidates.append(int(energy_boundary))
+
+    if f0_enabled:
+        try:
+            f0_info = _analyze_f0_variance(
+                audio=np.asarray(audio, dtype=np.float32).reshape(-1),
+                sample_rate=sample_rate,
+                ae_downsample_factor=ae_downsample_factor,
+                f0_fmin=f0_fmin,
+                f0_fmax=f0_fmax,
+                f0_variance_window_s=f0_variance_window_s,
+                f0_variance_hop_s=f0_variance_hop_s,
+                f0_variance_ratio_threshold=f0_variance_ratio_threshold,
+                min_voiced_ratio=min_voiced_ratio,
+            )
+        except ImportError as exc:
+            raise ImportError("librosa is required for trim_mode='f0'. Install with `pip install librosa`.") from exc
+        onset_latent_frame = f0_info.get("onset_latent_frame")
+        if isinstance(onset_latent_frame, (int, np.integer)):
+            candidates.append(int(onset_latent_frame))
+
+    boundary = int(min(candidates))
+    boundary = max(0, min(boundary, int(lat.shape[0])))
+
+    if boundary < int(latent_boundary * float(min_retained_ratio)):
+        return int(latent_boundary)
+    return boundary

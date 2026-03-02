@@ -232,3 +232,34 @@ def test_conversion_main_save_quantized_calls_pipeline(tmp_path: Path, monkeypat
     )
     assert rc == 0
     assert seen["out_dir"] == str(tmp_path / "quantized")
+
+
+def test_conversion_main_accepts_new_quantize_modes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pca_src = tmp_path / "pca_src.safetensors"
+    save_file_np(
+        {
+            "pca_components": np.ones((2, 4), dtype=np.float32),
+            "pca_mean": np.zeros((4,), dtype=np.float32),
+            "latent_scale": np.array([1.0], dtype=np.float32),
+        },
+        str(pca_src),
+    )
+
+    monkeypatch.setattr(
+        "echo_tts_mlx.conversion.convert_weights",
+        lambda **_kwargs: {"output_dir": str(tmp_path / "out"), "outputs": {}, "summary": {}},
+    )
+
+    rc = conversion_main(
+        [
+            "--components",
+            "pca",
+            "--pca",
+            str(pca_src),
+            "--output",
+            str(tmp_path / "out"),
+            "--quantize",
+            "mixed",
+        ]
+    )
+    assert rc == 0

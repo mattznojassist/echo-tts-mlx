@@ -57,6 +57,7 @@ def test_validate_quantize_case_insensitive():
 
     assert _validate_quantize_mode("None") == "none"
     assert _validate_quantize_mode(" 8BIT ") == "8bit"
+    assert _validate_quantize_mode(" MXFP4 ") == "mxfp4"
 
 
 def test_from_pretrained_accepts_quantize_mode(monkeypatch: pytest.MonkeyPatch):

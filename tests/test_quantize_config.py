@@ -41,3 +41,23 @@ def test_quantize_config_missing_key_raises(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="quantize config"):
         load_quantize_config(out_dir)
+
+
+def test_quantize_config_per_module_roundtrip(tmp_path: Path) -> None:
+    out_dir = tmp_path / "quantized-mixed"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    cfg = QuantizeConfig(
+        mode="mixed",
+        bits=8,
+        group_size=64,
+        quantized_modules=["blocks.18.attention.wq", "blocks.0.attention.wq"],
+        per_module=True,
+        modules={
+            "blocks.18.attention.wq": {"bits": 8, "group_size": 64, "mode": "affine"},
+            "blocks.0.attention.wq": {"bits": 4, "group_size": 32, "mode": "mxfp4"},
+        },
+    )
+    save_quantize_config(out_dir, cfg)
+    loaded = load_quantize_config(out_dir)
+    assert loaded == cfg

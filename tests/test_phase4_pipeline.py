@@ -89,9 +89,9 @@ def test_phase4_flattening_heuristic_detects_tail() -> None:
 
 
 def test_phase4_quality_preset_values() -> None:
-    steps, trunc = resolve_quality_preset("balanced")
+    steps, trunc = resolve_quality_preset("balanced", sequence_length=200)
     assert steps == 16
-    assert trunc == pytest.approx(0.7)
+    assert trunc == pytest.approx(0.8)
 
 
 @pytest.mark.skipif(not HAS_CONVERTED, reason="converted weights not present")

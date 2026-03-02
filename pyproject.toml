@@ -43,6 +43,8 @@ dev = [
     "torch>=2.0",
     "pytest",
     "pytest-cov",
+    "librosa",
+    "matplotlib",
 ]
 
 [project.scripts]

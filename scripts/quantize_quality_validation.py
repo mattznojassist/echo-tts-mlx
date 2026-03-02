@@ -43,7 +43,7 @@ def _run():
             "speaker": str(SPEAKER_REF_WAV),
         })
 
-    MODES = ["none", "8bit", "4bit"]
+    MODES = ["none", "8bit", "4bit", "mxfp4", "mixed"]
 
     def compute_mcd(ref_audio: np.ndarray, test_audio: np.ndarray, sr: int = SR, n_mfcc: int = 13) -> float:
         ref_mfcc = librosa.feature.mfcc(y=ref_audio, sr=sr, n_mfcc=n_mfcc)
@@ -141,7 +141,12 @@ def _run():
                 case_result["duration_ratio"] = round(dur_ratio, 3)
 
                 # Quality gates
-                mcd_threshold = 2.0 if mode == "8bit" else 4.0
+                mcd_threshold = {
+                    "8bit": 2.0,
+                    "4bit": 4.0,
+                    "mxfp4": 15.0,
+                    "mixed": 10.0,
+                }[mode]
                 case_result["mcd_pass"] = mcd < mcd_threshold
                 case_result["peak_ratio_pass"] = 0.8 <= peak_ratio <= 1.2
                 case_result["duration_ratio_pass"] = 0.9 <= dur_ratio <= 1.1
@@ -175,7 +180,7 @@ def _run():
             ref_wav = preprocess_wav(baseline_audio["cloned_short"], source_sr=SR)
             embed_ref = encoder.embed_utterance(ref_wav)
 
-            for mode in ["8bit", "4bit"]:
+            for mode in [m for m in MODES if m != "none"]:
                 quant_audio = np.array(librosa.load(str(RESULTS_DIR / f"cloned_short_{mode}.wav"), sr=SR)[0])
                 quant_wav = preprocess_wav(quant_audio, source_sr=SR)
                 embed_quant = encoder.embed_utterance(quant_wav)

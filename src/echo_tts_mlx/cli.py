@@ -9,7 +9,7 @@ import sys
 import time
 
 from .config import load_model_config
-from .pipeline import QUALITY_PRESETS, EchoTTS, resolve_quality_preset
+from .pipeline import QUALITY_PRESETS, EchoTTS, resolve_adaptive_truncation, resolve_quality_preset
 from .utils import duration_seconds, load_audio, peak_amplitude
 
 
@@ -36,16 +36,17 @@ def build_parser() -> argparse.ArgumentParser:
     generate.add_argument("--seed", type=int, default=None, help="Random seed (default: random)")
     generate.add_argument(
         "--truncation-factor",
-        type=float,
-        default=0.8,
-        help="Initial noise scaling factor (0.0-1.0)",
+        type=str,
+        default="0.8",
+        help="Initial noise scaling factor (0.0-1.0) or 'auto'",
     )
     generate.add_argument("--dtype", choices=("float16", "float32"), default="float16", help="DiT inference dtype")
-    generate.add_argument("--quantize", choices=("none", "8bit", "4bit"), default="none", help="Quantization mode")
+    generate.add_argument("--quantize", choices=("none", "8bit", "4bit", "mxfp4", "mixed"), default="none", help="Quantization mode")
     generate.add_argument("--force-speaker", action="store_true", help="Enable speaker KV scaling")
     generate.add_argument("--speaker-scale", type=float, default=1.5, help="Speaker KV scale when --force-speaker is set")
     generate.add_argument("--max-length", type=int, default=640, help="Maximum latent frames")
     generate.add_argument("--no-trim", action="store_true", help="Disable latent tail trimming")
+    generate.add_argument("--trim-mode", choices=("latent", "energy", "f0"), default="latent", help="Tail trimming mode")
     generate.add_argument("--verbose", action="store_true", help="Show progress and timing")
 
     info = sub.add_parser("info", help="Print local model and environment info")
@@ -97,12 +98,19 @@ def _run_info(weights_dir: Path) -> int:
 
 
 def _run_generate(args: argparse.Namespace) -> int:
+    def _resolve_cli_truncation(value: str, *, sequence_length: int) -> float | None:
+        raw = str(value).strip().lower()
+        if raw == "auto":
+            return resolve_adaptive_truncation(sequence_length)
+        out = float(value)
+        return out
+
     if args.force_speaker and args.speaker is None:
         raise ValueError("--force-speaker requires --speaker.")
     steps = int(args.steps)
-    truncation_factor = args.truncation_factor
+    truncation_factor = _resolve_cli_truncation(args.truncation_factor, sequence_length=int(args.max_length))
     if args.preset is not None:
-        steps, truncation_factor = resolve_quality_preset(args.preset)
+        steps, truncation_factor = resolve_quality_preset(args.preset, sequence_length=int(args.max_length))
 
     if steps < 1:
         raise ValueError("--steps must be >= 1.")
@@ -152,6 +160,7 @@ def _run_generate(args: argparse.Namespace) -> int:
         truncation_factor=truncation_factor,
         speaker_kv_scale=(float(args.speaker_scale) if args.force_speaker else None),
         trim_latents=not bool(args.no_trim),
+        trim_mode=args.trim_mode,
         progress_callback=progress_callback,
     )
     elapsed = time.perf_counter() - t0

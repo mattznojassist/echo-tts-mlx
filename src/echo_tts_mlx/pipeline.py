@@ -14,18 +14,28 @@ from .autoencoder import MlxFishS1DAC
 from .config import ModelConfig, load_model_config
 from .model import MlxEchoDiT, save_quantize_config
 from .pca import PCAState, load_pca_state
-from .sampler import SamplerConfig, find_flattening_point, sample_euler_cfg_independent_guidances
+from .sampler import SamplerConfig, find_content_boundary, find_flattening_point, sample_euler_cfg_independent_guidances
 from .tokenizer import tokenize
 from .utils import save_audio as save_audio_file
 
 
 DEFAULT_CONVERTED_WEIGHTS_DIR = Path("weights/converted")
-VALID_QUANTIZE_MODES = {"none", "8bit", "4bit"}
-QUALITY_PRESETS: dict[str, dict[str, float | int | None]] = {
-    "quality": {"num_steps": 32, "truncation_factor": 0.8},
-    "balanced": {"num_steps": 16, "truncation_factor": 0.7},
-    "fast": {"num_steps": 8, "truncation_factor": 0.6},
-    "draft": {"num_steps": 4, "truncation_factor": 0.5},
+VALID_QUANTIZE_MODES = {"none", "8bit", "4bit", "mxfp4", "mixed"}
+VALID_TRIM_MODES = {"latent", "energy", "f0"}
+# PLACEHOLDER — update after running truncation sweep
+ADAPTIVE_TRUNCATION: dict[int, float] = {
+    100: 0.8,
+    150: 0.8,
+    200: 0.8,
+    300: 0.8,
+    400: 0.8,
+    640: 0.8,
+}
+QUALITY_PRESETS: dict[str, dict[str, float | int | None | str]] = {
+    "quality": {"num_steps": 32, "truncation_factor": "auto"},
+    "balanced": {"num_steps": 16, "truncation_factor": "auto"},
+    "fast": {"num_steps": 8, "truncation_factor": "auto"},
+    "draft": {"num_steps": 4, "truncation_factor": "auto"},
 }
 
 
@@ -43,18 +53,48 @@ def _is_mlx_array(x: Any) -> bool:
 def _validate_quantize_mode(mode: str) -> str:
     normalized = str(mode).strip().lower()
     if normalized not in VALID_QUANTIZE_MODES:
-        raise ValueError(f"Invalid quantize mode '{mode}'. Expected one of: none, 8bit, 4bit.")
+        raise ValueError(f"Invalid quantize mode '{mode}'. Expected one of: none, 8bit, 4bit, mxfp4, mixed.")
     return normalized
 
 
-def resolve_quality_preset(name: str) -> tuple[int, float | None]:
+def _validate_trim_mode(mode: str) -> str:
+    normalized = str(mode).strip().lower()
+    if normalized not in VALID_TRIM_MODES:
+        raise ValueError(f"Invalid trim mode '{mode}'. Expected one of: latent, energy, f0.")
+    return normalized
+
+
+def resolve_adaptive_truncation(sequence_length: int | None) -> float:
+    if not ADAPTIVE_TRUNCATION:
+        return 0.8
+
+    xs = np.asarray(sorted(ADAPTIVE_TRUNCATION.keys()), dtype=np.float32)
+    ys = np.asarray([float(ADAPTIVE_TRUNCATION[int(x)]) for x in xs], dtype=np.float32)
+    if sequence_length is None:
+        return float(ys[-1])
+
+    seq = float(sequence_length)
+    if seq <= float(xs[0]):
+        return float(ys[0])
+    if seq >= float(xs[-1]):
+        return float(ys[-1])
+    return float(np.interp(seq, xs, ys))
+
+
+def resolve_quality_preset(name: str, *, sequence_length: int | None = None) -> tuple[int, float | None]:
     key = str(name).strip().lower()
     if key not in QUALITY_PRESETS:
         valid = ", ".join(sorted(QUALITY_PRESETS))
         raise ValueError(f"Invalid preset '{name}'. Expected one of: {valid}.")
     cfg = QUALITY_PRESETS[key]
-    truncation = cfg["truncation_factor"]
-    return int(cfg["num_steps"]), (None if truncation is None else float(truncation))
+    truncation_raw = cfg["truncation_factor"]
+    if truncation_raw is None:
+        truncation = None
+    elif str(truncation_raw).strip().lower() == "auto":
+        truncation = resolve_adaptive_truncation(sequence_length)
+    else:
+        truncation = float(truncation_raw)
+    return int(cfg["num_steps"]), truncation
 
 
 class EchoTTS:
@@ -111,7 +151,7 @@ class EchoTTS:
 
         mode = _validate_quantize_mode(self.model.quantize_mode)
         if mode == "none":
-            raise ValueError("Model is not quantized; load with --quantize 8bit or --quantize 4bit first.")
+            raise ValueError("Model is not quantized; load with --quantize 8bit, --quantize 4bit, --quantize mxfp4, or --quantize mixed first.")
 
         # Save DiT weights in-place after quantization.
         self.model.save_weights(out_dir / "dit_weights.safetensors")
@@ -450,9 +490,16 @@ class EchoTTS:
         latents: Any,
         *,
         trim_latents: bool = True,
+        trim_mode: str = "latent",
         trim_window_size: int = 20,
         trim_std_threshold: float = 0.05,
         trim_mean_threshold: float = 0.1,
+        energy_threshold_db: float = -40.0,
+        energy_hop_samples: int = 2048,
+        f0_variance_window_s: float = 2.0,
+        f0_variance_ratio_threshold: float = 2.0,
+        f0_min_voiced_ratio: float = 0.3,
+        min_retained_ratio: float = 0.5,
     ):
         """Decode latent tensor `(1, T, 80)` into waveform `(1, 1, samples)`."""
         mx = self.mx
@@ -461,14 +508,36 @@ class EchoTTS:
         audio = self.autoencoder.decode_zq(z_q)
 
         if trim_latents:
+            trim_mode = _validate_trim_mode(trim_mode)
             mx.eval(latents)
             lat_np = np.asarray(latents, dtype=np.float32)
-            trim_idx = find_flattening_point(
-                lat_np[0],
-                window_size=trim_window_size,
-                std_threshold=trim_std_threshold,
-                mean_threshold=trim_mean_threshold,
-            )
+            if trim_mode == "latent":
+                trim_idx = find_flattening_point(
+                    lat_np[0],
+                    window_size=trim_window_size,
+                    std_threshold=trim_std_threshold,
+                    mean_threshold=trim_mean_threshold,
+                )
+            else:
+                mx.eval(audio)
+                audio_np = np.asarray(audio, dtype=np.float32).reshape(-1)
+                trim_idx = find_content_boundary(
+                    lat_np[0],
+                    audio_np,
+                    sample_rate=self.config.sample_rate,
+                    ae_downsample_factor=self.config.ae_downsample_factor,
+                    latent_window=trim_window_size,
+                    latent_std_threshold=trim_std_threshold,
+                    latent_mean_threshold=trim_mean_threshold,
+                    energy_enabled=True,
+                    energy_threshold_db=energy_threshold_db,
+                    energy_hop_samples=energy_hop_samples,
+                    f0_enabled=(trim_mode == "f0"),
+                    f0_variance_window_s=f0_variance_window_s,
+                    f0_variance_ratio_threshold=f0_variance_ratio_threshold,
+                    min_voiced_ratio=f0_min_voiced_ratio,
+                    min_retained_ratio=min_retained_ratio,
+                )
             audio = audio[..., : trim_idx * self.config.ae_downsample_factor]
 
         mx.eval(audio)
@@ -494,6 +563,7 @@ class EchoTTS:
         speaker_kv_max_layers: int | None = None,
         speaker_kv_min_t: float | None = None,
         trim_latents: bool = True,
+        trim_mode: str = "latent",
         return_latents: bool = False,
         progress_callback: Callable[[int, int, float, bool], None] | None = None,
     ):
@@ -517,7 +587,11 @@ class EchoTTS:
             speaker_kv_min_t=speaker_kv_min_t,
             progress_callback=progress_callback,
         )
-        audio = self.decode_latents(latents, trim_latents=trim_latents)
+        audio = self.decode_latents(
+            latents,
+            trim_latents=trim_latents,
+            trim_mode=trim_mode,
+        )
         if return_latents:
             return audio, latents
         return audio

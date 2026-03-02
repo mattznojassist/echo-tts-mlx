@@ -12,6 +12,7 @@ import json
 import math
 from pathlib import Path
 from typing import Any
+import warnings
 
 import numpy as np
 from safetensors import safe_open
@@ -21,7 +22,7 @@ from .config import ModelConfig, load_model_config, resolve_converted_paths
 
 
 NEG_INF = -1e4
-VALID_QUANTIZE_MODES = {"none", "8bit", "4bit"}
+VALID_QUANTIZE_MODES = {"none", "8bit", "4bit", "mxfp4", "mixed"}
 QUANTIZE_CONFIG_FILENAME = "quantize_config.json"
 _LEGACY_QUANTIZE_CONFIG_FILENAMES = ("quantizeconfig.json",)
 
@@ -38,6 +39,12 @@ _QUANTIZE_SKIP = {
     "mlp_norm",
 }
 _QUANTIZE_SKIP_SUFFIXES = {"_down"}
+# Initial conservative estimate — refine with layer_sensitivity_sweep.py
+SENSITIVE_MODULES = {
+    f"blocks.{block}.attention.{name}"
+    for block in range(18, 24)
+    for name in ("wq", "wk", "wv", "wo", "gate")
+}
 
 
 @dataclass(frozen=True)
@@ -46,12 +53,14 @@ class QuantizeConfig:
     bits: int
     group_size: int
     quantized_modules: list[str]
+    per_module: bool = False
+    modules: dict[str, dict[str, int | str]] | None = None
 
 
 def _normalize_quantize_mode(mode: str) -> str:
     normalized = str(mode).strip().lower()
     if normalized not in VALID_QUANTIZE_MODES:
-        raise ValueError(f"Invalid quantize mode '{mode}'. Expected one of: none, 8bit, 4bit.")
+        raise ValueError(f"Invalid quantize mode '{mode}'. Expected one of: none, 8bit, 4bit, mxfp4, mixed.")
     return normalized
 
 
@@ -89,11 +98,31 @@ def load_quantize_config(weights_dir: str | Path) -> QuantizeConfig:
     if not isinstance(quantized_modules_raw, list) or not all(isinstance(x, str) for x in quantized_modules_raw):
         raise ValueError("Invalid quantize config: quantized_modules must be a list[str].")
 
+    per_module = bool(payload.get("per_module", False))
+    modules_raw = payload.get("modules")
+    modules: dict[str, dict[str, int | str]] | None = None
+    if per_module:
+        if not isinstance(modules_raw, dict):
+            raise ValueError("Invalid quantize config: modules must be a dict when per_module=true.")
+        modules = {}
+        for name, spec in modules_raw.items():
+            if not isinstance(name, str) or not isinstance(spec, dict):
+                raise ValueError("Invalid quantize config: modules must map str -> dict.")
+            if not {"bits", "group_size", "mode"}.issubset(spec):
+                raise ValueError("Invalid quantize config: module specs require bits/group_size/mode.")
+            modules[name] = {
+                "bits": int(spec["bits"]),
+                "group_size": int(spec["group_size"]),
+                "mode": str(spec["mode"]).strip().lower(),
+            }
+
     return QuantizeConfig(
         mode=mode,
         bits=bits,
         group_size=group_size,
         quantized_modules=list(quantized_modules_raw),
+        per_module=per_module,
+        modules=modules,
     )
 
 
@@ -102,12 +131,15 @@ def save_quantize_config(weights_dir: str | Path, config: QuantizeConfig) -> Pat
     root = Path(weights_dir)
     root.mkdir(parents=True, exist_ok=True)
     cfg_path = root / QUANTIZE_CONFIG_FILENAME
-    payload = {
+    payload: dict[str, Any] = {
         "mode": mode,
         "bits": int(config.bits),
         "group_size": int(config.group_size),
         "quantized_modules": list(dict.fromkeys(config.quantized_modules)),
     }
+    if bool(config.per_module):
+        payload["per_module"] = True
+        payload["modules"] = dict(config.modules or {})
     cfg_path.write_text(json.dumps(payload, indent=2) + "\n")
     return cfg_path
 
@@ -269,6 +301,7 @@ class MlxEchoDiT:
         self.dtype = getattr(mx, dtype)
         self.quantize_mode = "none"
         self._quantized_modules: dict[str, int] = {}
+        self._quantized_module_params: dict[str, dict[str, int | str]] = {}
         self._all_checkpoint_keys: list[str] = []
 
         self.tree = self._build_module_tree()
@@ -305,10 +338,27 @@ class MlxEchoDiT:
         if prequantized_cfg is not None:
             model._load_tree_weights(dit_path)
             model.quantize_mode = requested_mode
-            model._quantized_modules = {
-                name: (8 if requested_mode == "8bit" else (4 if name.startswith("blocks.") or name.startswith("cond_module.") else 8))
-                for name in prequantized_cfg.quantized_modules
-            }
+            model._quantized_module_params = {}
+            if prequantized_cfg.per_module and prequantized_cfg.modules:
+                for name, spec in prequantized_cfg.modules.items():
+                    model._quantized_module_params[name] = {
+                        "bits": int(spec["bits"]),
+                        "group_size": int(spec["group_size"]),
+                        "mode": str(spec["mode"]),
+                    }
+                model._quantized_modules = {
+                    name: int(spec["bits"])
+                    for name, spec in model._quantized_module_params.items()
+                }
+            elif requested_mode == "4bit":
+                model._quantized_modules = {
+                    name: (4 if name.startswith("blocks.") or name.startswith("cond_module.") else 8)
+                    for name in prequantized_cfg.quantized_modules
+                }
+            elif requested_mode in {"8bit", "mixed"}:
+                model._quantized_modules = {name: 8 for name in prequantized_cfg.quantized_modules}
+            else:
+                model._quantized_modules = {name: 4 for name in prequantized_cfg.quantized_modules}
             return model
 
         state = _load_dit_state(dit_path, dtype_name=dtype)
@@ -581,25 +631,30 @@ class MlxEchoDiT:
         if mode == "none":
             self.quantize_mode = "none"
             self._quantized_modules = {}
+            self._quantized_module_params = {}
             return
 
         selected: dict[str, int] = {}
+        selected_params: dict[str, dict[str, int | str]] = {}
 
         if mode == "8bit":
             def pred(path: str, module: Any) -> bool:
                 keep = self._quantize_predicate(path, module)
                 if keep:
                     selected[path] = 8
+                    selected_params[path] = {"bits": 8, "group_size": int(group_size), "mode": "affine"}
                 return keep
 
             self.nn.quantize(self.tree, group_size=group_size, bits=8, class_predicate=pred)
-        else:
+
+        elif mode == "4bit":
             def pred_dit(path: str, module: Any) -> bool:
                 keep = self._quantize_predicate(path, module) and (
                     path.startswith("blocks.") or path.startswith("cond_module.")
                 )
                 if keep:
                     selected[path] = 4
+                    selected_params[path] = {"bits": 4, "group_size": int(group_size), "mode": "affine"}
                 return keep
 
             def pred_encoder(path: str, module: Any) -> bool:
@@ -608,23 +663,74 @@ class MlxEchoDiT:
                 )
                 if keep:
                     selected[path] = 8
+                    selected_params[path] = {"bits": 8, "group_size": int(group_size), "mode": "affine"}
                 return keep
 
             self.nn.quantize(self.tree, group_size=group_size, bits=4, class_predicate=pred_dit)
             self.nn.quantize(self.tree, group_size=group_size, bits=8, class_predicate=pred_encoder)
 
+        elif mode == "mxfp4":
+            if int(group_size) != 32:
+                warnings.warn("MXFP4 requires group_size=32, ignoring provided value", stacklevel=2)
+
+            def pred(path: str, module: Any) -> bool:
+                keep = self._quantize_predicate(path, module)
+                if keep:
+                    selected[path] = 4
+                    selected_params[path] = {"bits": 4, "group_size": 32, "mode": "mxfp4"}
+                return keep
+
+            self.nn.quantize(self.tree, group_size=32, bits=4, mode="mxfp4", class_predicate=pred)
+
+        else:
+            def pred(path: str, module: Any) -> bool | dict[str, int | str]:
+                if not self._quantize_predicate(path, module):
+                    return False
+
+                if (
+                    path in SENSITIVE_MODULES
+                    or path.startswith("text_encoder.")
+                    or path.startswith("speaker_encoder.")
+                ):
+                    spec = {"bits": 8, "group_size": 64, "mode": "affine"}
+                else:
+                    spec = {"bits": 4, "group_size": 32, "mode": "mxfp4"}
+
+                selected[path] = int(spec["bits"])
+                selected_params[path] = dict(spec)
+                return spec
+
+            self.nn.quantize(self.tree, class_predicate=pred)
+
         self.quantize_mode = mode
         self._quantized_modules = selected
+        self._quantized_module_params = selected_params
 
     def quantize_config(self, *, group_size: int = 64) -> QuantizeConfig:
         if self.quantize_mode == "none":
             raise ValueError("Model is not quantized.")
-        bits = 8 if self.quantize_mode == "8bit" else 4
+        if self.quantize_mode == "8bit":
+            bits = 8
+            gs = int(group_size)
+        elif self.quantize_mode == "4bit":
+            bits = 4
+            gs = int(group_size)
+        elif self.quantize_mode == "mxfp4":
+            bits = 4
+            gs = 32
+        else:
+            bits = 8
+            gs = 64
+
+        per_module = self.quantize_mode == "mixed"
+        modules = dict(self._quantized_module_params) if per_module else None
         return QuantizeConfig(
             mode=self.quantize_mode,
             bits=bits,
-            group_size=group_size,
+            group_size=gs,
             quantized_modules=sorted(self._quantized_modules.keys()),
+            per_module=per_module,
+            modules=modules,
         )
 
     def _self_attention(

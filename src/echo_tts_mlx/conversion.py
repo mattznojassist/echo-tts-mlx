@@ -482,7 +482,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--quantize",
-        choices=("none", "8bit", "4bit"),
+        choices=("none", "8bit", "4bit", "mxfp4", "mixed"),
         default="none",
         help="Optional post-conversion quantization mode for DiT weights",
     )
@@ -523,7 +523,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.save_quantized is not None:
         if args.quantize == "none":
-            raise ValueError("--save-quantized requires --quantize 8bit or --quantize 4bit.")
+            raise ValueError("--save-quantized requires --quantize 8bit, 4bit, mxfp4, or mixed.")
         from .pipeline import EchoTTS
 
         pipe = EchoTTS.from_pretrained(args.output, dtype=args.dtype, quantize=args.quantize)

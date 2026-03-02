@@ -142,7 +142,52 @@ def test_generate_preset_overrides_steps_and_truncation(
     _ = capsys.readouterr()
     assert rc == 0
     assert seen["num_steps"] == 16
-    assert seen["truncation_factor"] == pytest.approx(0.7)
+    assert seen["truncation_factor"] == pytest.approx(0.8)
+
+
+def test_generate_accepts_auto_truncation_factor(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: dict[str, float] = {}
+
+    class _FakePipeline:
+        class _Cfg:
+            sample_rate = 44100
+
+        config = _Cfg()
+
+        def generate(self, **kwargs):
+            seen["truncation_factor"] = float(kwargs["truncation_factor"])
+            return np.ones((44100,), dtype=np.float32) * 0.1
+
+        def save_audio(self, _audio, output_path: Path):
+            output_path.write_bytes(b"RIFF")
+            return output_path
+
+    monkeypatch.setattr(
+        "echo_tts_mlx.cli.EchoTTS.from_pretrained",
+        lambda _weights, *, dtype="float16", quantize="none": _FakePipeline(),
+    )
+    monkeypatch.setattr("echo_tts_mlx.cli.resolve_adaptive_truncation", lambda seq: 0.73)
+
+    rc = main(
+        [
+            "generate",
+            "--text",
+            "hello",
+            "--output",
+            str(tmp_path / "tmp.wav"),
+            "--truncation-factor",
+            "auto",
+            "--max-length",
+            "333",
+        ]
+    )
+    _ = capsys.readouterr()
+    assert rc == 0
+    assert seen["truncation_factor"] == pytest.approx(0.73)
 
 
 @pytest.mark.skipif(not HAS_CONVERTED, reason="converted weights not present")
