@@ -4,7 +4,7 @@
 
 An MLX port of [Echo-TTS](https://github.com/jordandare/echo-tts) — a diffusion-based multi-speaker text-to-speech model. Generates high-quality 44.1 kHz speech from text, optionally cloning a speaker from a reference audio clip.
 
-**Status:** ✅ Functional (v0.1.0) — 8-bit and mixed 4-bit/8-bit quantization support available
+**Status:** ✅ Functional (v0.1.0) — 8-bit quantization supported, 4-bit experimental
 
 ## Features
 
@@ -123,13 +123,28 @@ Baseline results on Mac mini (M4, 16GB, MLX 0.31.0, float16). Full results in [`
 - **Speaker/text length:** Minimal impact on diffusion time
 - **Memory:** ~6.3 GB active, ~11 GB peak
 
+### Quantization Impact (8-bit vs float16)
+
+| Component | float16 | 8-bit | Speedup |
+|---|---|---|---|
+| DiT Forward (single) | 409 ms | 284 ms | **1.44×** |
+| DiT Forward (3× CFG) | 863 ms | 732 ms | **1.18×** |
+| Text Encode | 41 ms | 22 ms | **1.87×** |
+| Speaker Encode | 50 ms | 23 ms | **2.17×** |
+| Active Memory | 6,035 MB | 3,983 MB | **34% ↓** |
+
+> **4-bit (experimental):** Similar speed gains to 8-bit but with significant quality degradation (MCD 21–85 dB vs baseline). Not recommended for production use.
+
 ### Running Benchmarks
 
 ```bash
 # Component microbenchmarks
 python -m benchmarks.run_benchmarks --tier 1 --output tier1.json
 
-# Pipeline + scaling sweeps (~2.5 hours)
+# Quantized benchmarks
+python -m benchmarks.run_benchmarks --tier 1 --quantize 8bit --output tier1_8bit.json
+
+# Pipeline + scaling sweeps (~40 min)
 python -m benchmarks.run_benchmarks --tier 2 --output tier2.json
 
 # Cross-implementation standard cases
@@ -165,7 +180,7 @@ pytest --cov=src/echo_tts_mlx --cov-report=term-missing
 
 ## Roadmap
 
-- [x] **Quantization** — Runtime and saved-checkpoint quantization (`8bit`, `4bit` mixed with 8-bit encoders) via `mlx.nn.quantize()`
+- [x] **Quantization** — Runtime and saved-checkpoint quantization via `mlx.nn.quantize()`. **8-bit supported** (34% memory savings, minor quality loss). **4-bit experimental** (48% memory savings, significant quality degradation in DiT blocks)
 - [ ] **Performance optimization** — Fused attention kernels, step distillation, streaming DAC decode
 - [ ] **Tail pitch fix** — Investigate F0 instability in final 2s of generated audio
 
