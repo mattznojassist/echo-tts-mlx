@@ -1,0 +1,87 @@
+{
+  "schema_version": 1,
+  "metadata": {
+    "implementation": "echo-tts-mlx",
+    "version": "0.1.0",
+    "backend": "mlx",
+    "device": "arm (arm64)",
+    "os": "macOS-15.7.3-arm64-arm-64bit-Mach-O",
+    "dtype": "float16",
+    "quantize": "none",
+    "timestamp": "2026-03-02T01:01:00.629864Z",
+    "git_sha": "0d33993",
+    "python_version": "3.14.2",
+    "mlx_version": "0.31.0",
+    "warmup_runs": 2,
+    "cooldown_s": 3.0,
+    "sample_rate": 44100
+  },
+  "tier1": {
+    "bench_model_load": {
+      "median_ms": 27676.115917041898,
+      "std_ms": 4509.439241382661,
+      "runs": 3,
+      "warmup": 0
+    },
+    "bench_text_encode": {
+      "median_ms": 41.27687495201826,
+      "std_ms": 0.3144255070923876,
+      "runs": 5,
+      "warmup": 2
+    },
+    "bench_speaker_encode": {
+      "median_ms": 49.67641597613692,
+      "std_ms": 1.4062780759412694,
+      "runs": 5,
+      "warmup": 2
+    },
+    "bench_kv_cache_text": {
+      "median_ms": 15.026916051283479,
+      "std_ms": 0.7464066199313742,
+      "runs": 5,
+      "warmup": 2
+    },
+    "bench_kv_cache_speaker": {
+      "median_ms": 17.736040987074375,
+      "std_ms": 1.8950410487011615,
+      "runs": 5,
+      "warmup": 2
+    },
+    "bench_dit_forward_single": {
+      "median_ms": 409.28308304864913,
+      "std_ms": 1.3860739576287398,
+      "runs": 5,
+      "warmup": 2
+    },
+    "bench_dit_forward_cfg": {
+      "median_ms": 863.3460410637781,
+      "std_ms": 6.153966654489128,
+      "runs": 5,
+      "warmup": 2
+    },
+    "bench_pca_encode": {
+      "median_ms": 0.28445792850106955,
+      "std_ms": 0.028525460799466256,
+      "runs": 5,
+      "warmup": 2
+    },
+    "bench_pca_decode": {
+      "median_ms": 0.255958060733974,
+      "std_ms": 0.04768389105646152,
+      "runs": 5,
+      "warmup": 2
+    },
+    "bench_dac_encode": {
+      "median_ms": 772.1240409882739,
+      "std_ms": 67.82356231673376,
+      "runs": 5,
+      "warmup": 2
+    },
+    "bench_dac_decode": {
+      "median_ms": 1682.467959006317,
+      "std_ms": 12.64526671125631,
+      "runs": 5,
+      "warmup": 2
+    }
+  }
+}

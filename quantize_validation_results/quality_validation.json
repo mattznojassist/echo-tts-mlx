@@ -1,0 +1,131 @@
+{
+  "none": {
+    "load_time_s": 20.5,
+    "active_memory_mb": 6035,
+    "peak_memory_mb": 6035,
+    "cases": {
+      "short_uncond": {
+        "gen_time_s": 13.1,
+        "duration_s": 3.62,
+        "peak_amplitude": 0.8967,
+        "deterministic": true,
+        "det_max_diff": "0.00e+00",
+        "audio_file": "short_uncond_none.wav"
+      },
+      "medium_uncond": {
+        "gen_time_s": 22.3,
+        "duration_s": 4.09,
+        "peak_amplitude": 0.9533,
+        "deterministic": true,
+        "det_max_diff": "0.00e+00",
+        "audio_file": "medium_uncond_none.wav"
+      },
+      "cloned_short": {
+        "gen_time_s": 22.8,
+        "duration_s": 2.55,
+        "peak_amplitude": 0.5854,
+        "deterministic": true,
+        "det_max_diff": "0.00e+00",
+        "audio_file": "cloned_short_none.wav"
+      }
+    }
+  },
+  "8bit": {
+    "load_time_s": 66.2,
+    "active_memory_mb": 6039,
+    "peak_memory_mb": 10508,
+    "cases": {
+      "short_uncond": {
+        "gen_time_s": 10.5,
+        "duration_s": 3.62,
+        "peak_amplitude": 0.9057,
+        "deterministic": true,
+        "det_max_diff": "0.00e+00",
+        "mcd_db": 6.49,
+        "peak_ratio": 1.01,
+        "duration_ratio": 1.0,
+        "mcd_pass": false,
+        "peak_ratio_pass": true,
+        "duration_ratio_pass": true,
+        "audio_file": "short_uncond_8bit.wav"
+      },
+      "medium_uncond": {
+        "gen_time_s": 18.6,
+        "duration_s": 4.09,
+        "peak_amplitude": 0.9526,
+        "deterministic": true,
+        "det_max_diff": "0.00e+00",
+        "mcd_db": 3.86,
+        "peak_ratio": 0.999,
+        "duration_ratio": 1.0,
+        "mcd_pass": false,
+        "peak_ratio_pass": true,
+        "duration_ratio_pass": true,
+        "audio_file": "medium_uncond_8bit.wav"
+      },
+      "cloned_short": {
+        "gen_time_s": 25.6,
+        "duration_s": 2.55,
+        "peak_amplitude": 0.5743,
+        "deterministic": true,
+        "det_max_diff": "0.00e+00",
+        "mcd_db": 2.91,
+        "peak_ratio": 0.981,
+        "duration_ratio": 1.0,
+        "mcd_pass": false,
+        "peak_ratio_pass": true,
+        "duration_ratio_pass": true,
+        "audio_file": "cloned_short_8bit.wav"
+      }
+    }
+  },
+  "4bit": {
+    "load_time_s": 42.2,
+    "active_memory_mb": 6040,
+    "peak_memory_mb": 10508,
+    "cases": {
+      "short_uncond": {
+        "gen_time_s": 16.1,
+        "duration_s": 3.62,
+        "peak_amplitude": 0.916,
+        "deterministic": true,
+        "det_max_diff": "0.00e+00",
+        "mcd_db": 48.19,
+        "peak_ratio": 1.022,
+        "duration_ratio": 1.0,
+        "mcd_pass": false,
+        "peak_ratio_pass": true,
+        "duration_ratio_pass": true,
+        "audio_file": "short_uncond_4bit.wav"
+      },
+      "medium_uncond": {
+        "gen_time_s": 23.5,
+        "duration_s": 4.37,
+        "peak_amplitude": 0.9343,
+        "deterministic": true,
+        "det_max_diff": "0.00e+00",
+        "mcd_db": 85.42,
+        "peak_ratio": 0.98,
+        "duration_ratio": 1.068,
+        "mcd_pass": false,
+        "peak_ratio_pass": true,
+        "duration_ratio_pass": true,
+        "audio_file": "medium_uncond_4bit.wav"
+      },
+      "cloned_short": {
+        "gen_time_s": 23.9,
+        "duration_s": 2.55,
+        "peak_amplitude": 0.6598,
+        "deterministic": true,
+        "det_max_diff": "0.00e+00",
+        "mcd_db": 21.28,
+        "peak_ratio": 1.127,
+        "duration_ratio": 1.0,
+        "mcd_pass": false,
+        "peak_ratio_pass": true,
+        "duration_ratio_pass": true,
+        "audio_file": "cloned_short_4bit.wav"
+      }
+    }
+  }
+}

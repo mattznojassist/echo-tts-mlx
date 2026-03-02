@@ -226,6 +226,7 @@ class BenchmarkRuntime:
     config: Any
     weights_dir: Path
     dtype: str
+    quantize: str = "none"
 
 
 @dataclass
@@ -305,11 +306,11 @@ def _benchmark_measure(
     return times, outs
 
 
-def _load_runtime(*, weights_dir: Path, dtype: str) -> BenchmarkRuntime:
+def _load_runtime(*, weights_dir: Path, dtype: str, quantize: str = "none") -> BenchmarkRuntime:
     from echo_tts_mlx.pipeline import EchoTTS
 
     mx = _try_import_mlx()
-    pipeline = EchoTTS.from_pretrained(weights_dir, dtype=dtype)
+    pipeline = EchoTTS.from_pretrained(weights_dir, dtype=dtype, quantize=quantize)
     sync = SyncAdapter(mx=mx)
     return BenchmarkRuntime(
         mx=mx,
@@ -318,6 +319,7 @@ def _load_runtime(*, weights_dir: Path, dtype: str) -> BenchmarkRuntime:
         config=pipeline.config,
         weights_dir=weights_dir,
         dtype=dtype,
+        quantize=quantize,
     )
 
 
@@ -443,7 +445,7 @@ def _benchmark_tier1(runtime: BenchmarkRuntime, *, warmup: int, runs: int, name_
     def _bench_model_load() -> Any:
         from echo_tts_mlx.pipeline import EchoTTS
 
-        fresh = EchoTTS.from_pretrained(runtime.weights_dir, dtype=runtime.dtype)
+        fresh = EchoTTS.from_pretrained(runtime.weights_dir, dtype=runtime.dtype, quantize=runtime.quantize)
         tensor = fresh.model.t("in_proj.weight")
         mx.eval(tensor)
         return tensor
@@ -460,8 +462,8 @@ def _benchmark_tier1(runtime: BenchmarkRuntime, *, warmup: int, runs: int, name_
             out.append(
                 model._project_kv(
                     text_hidden,
-                    k_weight=model.t(f"blocks.{i}.attention.wk_text.weight"),
-                    v_weight=model.t(f"blocks.{i}.attention.wv_text.weight"),
+                    k_weight=f"blocks.{i}.attention.wk_text",
+                    v_weight=f"blocks.{i}.attention.wv_text",
                     k_norm_weight=model.t(f"blocks.{i}.attention.k_norm.weight"),
                 )
             )
@@ -473,8 +475,8 @@ def _benchmark_tier1(runtime: BenchmarkRuntime, *, warmup: int, runs: int, name_
             out.append(
                 model._project_kv(
                     speaker_hidden,
-                    k_weight=model.t(f"blocks.{i}.attention.wk_speaker.weight"),
-                    v_weight=model.t(f"blocks.{i}.attention.wv_speaker.weight"),
+                    k_weight=f"blocks.{i}.attention.wk_speaker",
+                    v_weight=f"blocks.{i}.attention.wv_speaker",
                     k_norm_weight=model.t(f"blocks.{i}.attention.k_norm.weight"),
                 )
             )
@@ -1107,6 +1109,7 @@ def _build_metadata(*, runtime: BenchmarkRuntime, warmup: int, cooldown_s: float
         "device": _detect_device_name(),
         "os": platform.platform(),
         "dtype": runtime.dtype,
+        "quantize": runtime.quantize,
         "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         "git_sha": _git_sha(),
         "python_version": platform.python_version(),
@@ -1194,6 +1197,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT, help="Output JSON path")
     parser.add_argument("--weights", type=Path, default=Path("weights/converted"), help="Converted weights directory")
     parser.add_argument("--dtype", choices=["float16", "float32"], default="float16", help="Inference dtype")
+    parser.add_argument("--quantize", choices=["none", "8bit", "4bit"], default="none", help="Quantization mode")
     parser.add_argument("--warmup", type=int, default=DEFAULT_WARMUP, help="Warmup runs for non-cold benchmarks")
     parser.add_argument(
         "--runs",
@@ -1251,7 +1255,7 @@ def run(argv: Sequence[str] | None = None) -> dict[str, Any]:
     if args.warmup < 0:
         raise ValueError("--warmup must be >= 0")
 
-    runtime = _load_runtime(weights_dir=args.weights, dtype=args.dtype)
+    runtime = _load_runtime(weights_dir=args.weights, dtype=args.dtype, quantize=args.quantize)
 
     report: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
