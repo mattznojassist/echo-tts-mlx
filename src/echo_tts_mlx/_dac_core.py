@@ -1,7 +1,4 @@
-"""MLX implementation for the Fish S1-DAC Phase 0 spike.
-
-The implementation is inference-only and mirrors the Phase 0 torch reference.
-"""
+"""MLX implementation for Fish S1-DAC inference with converted checkpoints."""
 
 from __future__ import annotations
 
@@ -10,7 +7,7 @@ from typing import Optional
 
 import numpy as np
 
-from .common import to_mlx_state
+from ._conversion_utils import to_mlx_state
 
 try:
     import mlx.core as mx
@@ -20,7 +17,7 @@ except ImportError:  # pragma: no cover - handled at runtime in CLI
 
 def _require_mlx() -> None:
     if mx is None:  # pragma: no cover
-        raise RuntimeError("MLX is required for the Phase 0 MLX path.")
+        raise RuntimeError("MLX is required for DAC inference.")
 
 
 def _snake(x: "mx.array", alpha: "mx.array") -> "mx.array":

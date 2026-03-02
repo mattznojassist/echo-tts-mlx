@@ -192,7 +192,7 @@ def test_generate_accepts_auto_truncation_factor(
 
 @pytest.mark.skipif(not HAS_CONVERTED, reason="converted weights not present")
 @pytest.mark.skipif(not HAS_MLX, reason="mlx not installed or runtime unavailable")
-def test_phase5_cli_generate_gate_deterministic_and_valid(tmp_path: Path) -> None:
+def test_cli_generate_gate_deterministic_and_valid(tmp_path: Path) -> None:
     import soundfile as sf
 
     out1 = tmp_path / "out1.wav"
@@ -209,7 +209,7 @@ def test_phase5_cli_generate_gate_deterministic_and_valid(tmp_path: Path) -> Non
         "echo_tts_mlx.cli",
         "generate",
         "--text",
-        "Phase five CLI determinism gate.",
+        "CLI determinism gate.",
         "--weights",
         str(WEIGHTS_DIR),
         "--steps",

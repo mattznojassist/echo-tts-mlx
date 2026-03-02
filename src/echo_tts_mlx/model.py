@@ -1,6 +1,6 @@
-"""Phase 2 core EchoDiT model (MLX inference path).
+"""Core EchoDiT model (MLX inference path).
 
-This module intentionally supports only converted Phase 1 checkpoints from
+This module intentionally supports only converted checkpoints from
 `weights/converted/` and does not include upstream/HF loading fallback.
 """
 
@@ -290,7 +290,7 @@ def _merge_heads(x: Any, mx: Any) -> Any:
 
 
 class MlxEchoDiT:
-    """Inference-only EchoDiT core for Phase 2."""
+    """Inference-only EchoDiT core."""
 
     def __init__(self, config: ModelConfig, *, dtype: str = "float16") -> None:
         mx = _require_mlx()

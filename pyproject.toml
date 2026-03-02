@@ -49,7 +49,6 @@ dev = [
 
 [project.scripts]
 echo-tts-mlx = "echo_tts_mlx.cli:main"
-echo-tts-mlx-phase0 = "echo_tts_mlx.phase0.run:main"
 
 [project.urls]
 Repository = "https://github.com/mattznojassist/echo-tts-mlx"

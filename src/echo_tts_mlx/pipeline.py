@@ -1,4 +1,4 @@
-"""Phase 4 tensor-first Echo-TTS pipeline."""
+"""Echo-TTS inference pipeline."""
 
 from __future__ import annotations
 
@@ -98,7 +98,7 @@ def resolve_quality_preset(name: str, *, sequence_length: int | None = None) -> 
 
 
 class EchoTTS:
-    """End-to-end tensor-first inference pipeline (Phase 4)."""
+    """End-to-end tensor-first inference pipeline."""
 
     def __init__(
         self,
@@ -227,7 +227,7 @@ class EchoTTS:
                 mono = x.mean(axis=1)
         elif x.ndim == 3:
             if x.shape[0] != 1:
-                raise ValueError(f"Phase 4 supports a single reference clip (batch=1), got shape {tuple(x.shape)}")
+                raise ValueError(f"Expected a single reference clip (batch=1), got shape {tuple(x.shape)}")
             if x.shape[1] == 1:
                 mono = x[0, 0]
             else:

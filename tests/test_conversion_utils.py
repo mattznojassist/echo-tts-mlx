@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from echo_tts_mlx.phase0.common import (
+from echo_tts_mlx._conversion_utils import (
     DEFAULT_DAC_CHECKPOINT,
     load_and_fold_dac_state,
     read_safetensor_header,

@@ -13,8 +13,6 @@ WEIGHTS_DIR = Path("weights/converted")
 CONFIG_PATH = WEIGHTS_DIR / "config.json"
 DAC_PATH = WEIGHTS_DIR / "dac_weights.safetensors"
 
-HAS_TORCH = importlib.util.find_spec("torch") is not None
-
 
 def _mlx_runtime_available() -> bool:
     if importlib.util.find_spec("mlx") is None:
@@ -80,7 +78,7 @@ def _best_aligned_metrics(reference: np.ndarray, candidate: np.ndarray, max_lag:
     return best_snr, best_corr, best_lag
 
 
-def test_phase3_dac_float32_only_policy() -> None:
+def test_dac_float32_only_policy() -> None:
     from echo_tts_mlx.autoencoder import MlxFishS1DAC
 
     with pytest.raises(ValueError):
@@ -88,7 +86,7 @@ def test_phase3_dac_float32_only_policy() -> None:
 
 
 @pytest.mark.skipif(not CONFIG_PATH.exists() or not DAC_PATH.exists(), reason="converted DAC weights not present")
-def test_phase3_resolve_converted_dac_paths() -> None:
+def test_resolve_converted_dac_paths() -> None:
     from echo_tts_mlx.autoencoder import resolve_converted_dac_paths
 
     config_path, dac_path = resolve_converted_dac_paths(WEIGHTS_DIR)
@@ -97,117 +95,42 @@ def test_phase3_resolve_converted_dac_paths() -> None:
 
 
 @pytest.mark.skipif(not CONFIG_PATH.exists() or not DAC_PATH.exists(), reason="converted DAC weights not present")
-@pytest.mark.skipif(not HAS_TORCH, reason="torch not installed")
-def test_phase3_torch_encode_decode_smoke() -> None:
-    import torch
+@pytest.mark.skipif(not HAS_MLX, reason="mlx not installed or runtime unavailable")
+def test_mlx_encode_decode_smoke() -> None:
+    import mlx.core as mx
 
-    from echo_tts_mlx.phase3.torch_ref import TorchFishS1DAC
+    from echo_tts_mlx.autoencoder import MlxFishS1DAC
 
-    model = TorchFishS1DAC.from_pretrained(WEIGHTS_DIR, device="cpu")
+    model = MlxFishS1DAC.from_pretrained(WEIGHTS_DIR, dtype="float32")
     audio_np = _known_waveform(samples=4096)
-    audio = torch.from_numpy(audio_np)
 
-    with torch.no_grad():
-        z_q, codes, latents = model.encode_zq(audio)
-        recon = model.decode_zq(z_q)
+    z_q, codes, latents = model.encode_zq(audio_np)
+    recon = model.decode_zq(z_q)
+    mx.eval(z_q, codes, latents, recon)
 
     assert tuple(z_q.shape) == (1, 1024, 2)
     assert tuple(codes.shape) == (10, 1, 2)
     assert tuple(latents.shape) == (1, 80, 2)
-    assert tuple(recon.shape) == tuple(audio.shape)
-    assert torch.isfinite(recon).all()
+    assert tuple(recon.shape) == tuple(audio_np.shape)
+    assert bool(np.isfinite(np.asarray(recon)).all())
 
 
 @pytest.mark.skipif(not CONFIG_PATH.exists() or not DAC_PATH.exists(), reason="converted DAC weights not present")
-@pytest.mark.skipif(not HAS_TORCH, reason="torch not installed")
 @pytest.mark.skipif(not HAS_MLX, reason="mlx not installed or runtime unavailable")
-def test_phase3_torch_vs_mlx_encode_decode_parity() -> None:
-    import torch
+def test_mlx_roundtrip_quality_gate() -> None:
     import mlx.core as mx
 
     from echo_tts_mlx.autoencoder import MlxFishS1DAC
-    from echo_tts_mlx.phase3.torch_ref import TorchFishS1DAC
 
-    audio_np = _known_waveform(samples=4096)
-
-    torch_model = TorchFishS1DAC.from_pretrained(WEIGHTS_DIR, device="cpu")
-    mlx_model = MlxFishS1DAC.from_pretrained(WEIGHTS_DIR, dtype="float32")
-
-    with torch.no_grad():
-        torch_zq, torch_codes, torch_latents = torch_model.encode_zq(torch.from_numpy(audio_np))
-        torch_decoded = torch_model.decode_zq(torch_zq).cpu().numpy()
-
-    mlx_zq, mlx_codes, mlx_latents = mlx_model.encode_zq(audio_np)
-    # Decode parity path: feed identical z_q into both implementations.
-    mlx_decoded = mlx_model.decode_zq(torch_zq.cpu().numpy())
-    mx.eval(mlx_zq, mlx_codes, mlx_latents, mlx_decoded)
-
-    torch_zq_np = torch_zq.cpu().numpy()
-    torch_codes_np = torch_codes.cpu().numpy()
-    torch_latents_np = torch_latents.cpu().numpy()
-
-    mlx_zq_np = np.asarray(mlx_zq).astype(np.float32)
-    mlx_codes_np = np.asarray(mlx_codes)
-    mlx_latents_np = np.asarray(mlx_latents).astype(np.float32)
-    mlx_decoded_np = np.asarray(mlx_decoded).astype(np.float32)
-
-    zq_max_abs = float(np.max(np.abs(torch_zq_np - mlx_zq_np)))
-    latents_max_abs = float(np.max(np.abs(torch_latents_np - mlx_latents_np)))
-    decode_max_abs = float(np.max(np.abs(torch_decoded - mlx_decoded_np)))
-
-    assert zq_max_abs <= 1e-3
-    assert np.array_equal(torch_codes_np, mlx_codes_np)
-    assert latents_max_abs <= 1e-3
-    assert decode_max_abs <= 1e-3
-
-
-@pytest.mark.skipif(not CONFIG_PATH.exists() or not DAC_PATH.exists(), reason="converted DAC weights not present")
-@pytest.mark.skipif(not HAS_TORCH, reason="torch not installed")
-def test_phase3_torch_roundtrip_quality_gate() -> None:
-    import torch
-
-    from echo_tts_mlx.phase3.torch_ref import TorchFishS1DAC
-
-    model = TorchFishS1DAC.from_pretrained(WEIGHTS_DIR, device="cpu")
+    model = MlxFishS1DAC.from_pretrained(WEIGHTS_DIR, dtype="float32")
     audio_np = _known_waveform(samples=16_384)
 
-    with torch.no_grad():
-        z_q, _, _ = model.encode_zq(torch.from_numpy(audio_np))
-        recon = model.decode_zq(z_q).cpu().numpy()
+    z_q, _, _ = model.encode_zq(audio_np)
+    recon = model.decode_zq(z_q)
+    mx.eval(z_q, recon)
+    recon_np = np.asarray(recon).astype(np.float32)
 
-    snr_db, corr, lag = _best_aligned_metrics(audio_np, recon, max_lag=64)
+    snr_db, corr, lag = _best_aligned_metrics(audio_np, recon_np, max_lag=64)
 
-    assert snr_db >= 5.0, f"torch round-trip SNR too low: {snr_db:.3f} dB (lag={lag})"
-    assert corr >= 0.85, f"torch round-trip correlation too low: {corr:.4f} (lag={lag})"
-
-
-@pytest.mark.skipif(not CONFIG_PATH.exists() or not DAC_PATH.exists(), reason="converted DAC weights not present")
-@pytest.mark.skipif(not HAS_TORCH, reason="torch not installed")
-@pytest.mark.skipif(not HAS_MLX, reason="mlx not installed or runtime unavailable")
-def test_phase3_torch_vs_mlx_roundtrip_quality_parity() -> None:
-    import torch
-    import mlx.core as mx
-
-    from echo_tts_mlx.autoencoder import MlxFishS1DAC
-    from echo_tts_mlx.phase3.torch_ref import TorchFishS1DAC
-
-    torch_model = TorchFishS1DAC.from_pretrained(WEIGHTS_DIR, device="cpu")
-    mlx_model = MlxFishS1DAC.from_pretrained(WEIGHTS_DIR, dtype="float32")
-    audio_np = _known_waveform(samples=16_384)
-
-    with torch.no_grad():
-        torch_zq, _, _ = torch_model.encode_zq(torch.from_numpy(audio_np))
-        torch_recon = torch_model.decode_zq(torch_zq).cpu().numpy()
-
-    mlx_zq, _, _ = mlx_model.encode_zq(audio_np)
-    mlx_recon = mlx_model.decode_zq(mlx_zq)
-    mx.eval(mlx_zq, mlx_recon)
-    mlx_recon_np = np.asarray(mlx_recon).astype(np.float32)
-
-    torch_snr_db, torch_corr, _ = _best_aligned_metrics(audio_np, torch_recon, max_lag=64)
-    mlx_snr_db, mlx_corr, _ = _best_aligned_metrics(audio_np, mlx_recon_np, max_lag=64)
-
-    assert mlx_snr_db >= 5.0, f"mlx round-trip SNR too low: {mlx_snr_db:.3f} dB"
-    assert mlx_corr >= 0.85, f"mlx round-trip correlation too low: {mlx_corr:.4f}"
-    assert abs(mlx_snr_db - torch_snr_db) <= 0.25
-    assert abs(mlx_corr - torch_corr) <= 0.02
+    assert snr_db >= 5.0, f"mlx round-trip SNR too low: {snr_db:.3f} dB (lag={lag})"
+    assert corr >= 0.85, f"mlx round-trip correlation too low: {corr:.4f} (lag={lag})"

@@ -1,4 +1,4 @@
-"""Phase 3 Fish S1-DAC MLX wrapper (converted checkpoints only, float32 path)."""
+"""Fish S1-DAC MLX wrapper (converted checkpoints only, float32 path)."""
 
 from __future__ import annotations
 
@@ -45,15 +45,15 @@ def load_converted_dac_state(weights_dir: str | Path) -> dict[str, np.ndarray]:
 
 
 class MlxFishS1DAC:
-    """MLX Fish S1-DAC autoencoder wrapper around the validated Phase 0 implementation.
+    """MLX Fish S1-DAC autoencoder wrapper around the validated DAC implementation.
 
     This class is converted-checkpoint only and enforces float32 DAC execution.
     """
 
     def __init__(self, np_state: dict[str, np.ndarray]) -> None:
-        from .phase0.mlx_impl import MlxFishS1DAC as _Phase0MlxFishS1DAC
+        from ._dac_core import MlxFishS1DAC as _DacCoreFishS1DAC
 
-        self._impl = _Phase0MlxFishS1DAC(np_state)
+        self._impl = _DacCoreFishS1DAC(np_state)
 
     @classmethod
     def from_pretrained(
@@ -64,7 +64,7 @@ class MlxFishS1DAC:
     ) -> "MlxFishS1DAC":
         if dtype != "float32":
             raise ValueError(
-                f"Phase 3 DAC path is float32-only. Received dtype={dtype!r}. "
+                f"DAC path is float32-only. Received dtype={dtype!r}. "
                 "Use dtype='float32'."
             )
         state = load_converted_dac_state(weights_dir)

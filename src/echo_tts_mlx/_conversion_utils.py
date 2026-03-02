@@ -1,4 +1,4 @@
-"""Phase 0 utilities for Fish S1-DAC checkpoint loading and normalization folding."""
+"""Checkpoint conversion utilities and weight-norm folding helpers."""
 
 from __future__ import annotations
 
@@ -72,7 +72,7 @@ def _safe_open_np(path: str | Path) -> dict[str, np.ndarray]:
             try:
                 out[key] = np.asarray(f.get_tensor(key))
             except TypeError:
-                # Numpy backend cannot decode bf16 directly. For Phase 0 this only
+                # Numpy backend cannot decode bf16 directly. This only
                 # affects registered buffers we recompute anyway.
                 continue
     return out
@@ -147,7 +147,7 @@ def to_torch_state(np_state: dict[str, np.ndarray]) -> dict[str, "torch.Tensor"]
     try:
         import torch
     except ImportError as exc:  # pragma: no cover - exercised only when torch missing
-        raise RuntimeError("PyTorch is required for the Phase 0 torch reference path.") from exc
+        raise RuntimeError("PyTorch is required for torch tensor conversion.") from exc
 
     return {k: torch.from_numpy(v.copy()) for k, v in np_state.items()}
 
@@ -157,6 +157,6 @@ def to_mlx_state(np_state: dict[str, np.ndarray]) -> dict[str, "mx.array"]:
     try:
         import mlx.core as mx
     except ImportError as exc:  # pragma: no cover - exercised only when mlx missing
-        raise RuntimeError("MLX is required for the Phase 0 MLX path.") from exc
+        raise RuntimeError("MLX is required for MLX tensor conversion.") from exc
 
     return {k: mx.array(v) for k, v in np_state.items()}

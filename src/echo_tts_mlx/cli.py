@@ -18,7 +18,6 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser("convert", help="Convert local upstream checkpoints to MLX-ready weights")
-    sub.add_parser("phase0", help="Run Phase 0 DAC encode/decode parity spike")
     generate = sub.add_parser("generate", help="Generate speech from text")
     generate.add_argument("--text", type=str, required=True, help="Input text")
     generate.add_argument("--speaker", type=Path, default=None, help="Optional speaker reference audio path")
@@ -191,11 +190,6 @@ def main(argv: list[str] | None = None) -> int:
         from .conversion import main as convert_main
 
         return convert_main(rest)
-
-    if args.command == "phase0":
-        from .phase0.run import main as phase0_main
-
-        return phase0_main(rest)
 
     if rest:
         parser.error(f"Unrecognized arguments: {' '.join(rest)}")

@@ -1,4 +1,4 @@
-"""Phase 1 weight conversion utilities and CLI.
+"""Weight conversion utilities and CLI.
 
 Converts local upstream checkpoints into runtime-ready safetensors for MLX.
 """
@@ -14,7 +14,7 @@ from typing import Any
 from safetensors import safe_open
 from safetensors.numpy import save_file as save_file_np
 
-from .phase0.common import (
+from ._conversion_utils import (
     DEFAULT_DAC_CHECKPOINT,
     DEFAULT_DIT_CHECKPOINT,
     DEFAULT_PCA_CHECKPOINT,
