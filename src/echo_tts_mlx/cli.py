@@ -31,7 +31,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     generate.add_argument("--steps", type=int, default=40, help="Diffusion steps")
     generate.add_argument("--cfg-text", type=float, default=3.0, help="Text guidance scale")
-    generate.add_argument("--cfg-speaker", type=float, default=8.0, help="Speaker guidance scale")
+    generate.add_argument(
+        "--cfg-speaker",
+        type=float,
+        default=None,
+        help="Speaker guidance scale (default: 8.0 standard, 5.0 blockwise)",
+    )
     generate.add_argument("--seed", type=int, default=None, help="Random seed (default: random)")
     generate.add_argument(
         "--truncation-factor",
@@ -44,6 +49,18 @@ def build_parser() -> argparse.ArgumentParser:
     generate.add_argument("--force-speaker", action="store_true", help="Enable speaker KV scaling")
     generate.add_argument("--speaker-scale", type=float, default=1.5, help="Speaker KV scale when --force-speaker is set")
     generate.add_argument("--max-length", type=int, default=640, help="Maximum latent frames")
+    generate.add_argument(
+        "--blockwise",
+        type=str,
+        default=None,
+        help="Comma-separated latent block sizes (e.g. 128,128,64). Enables blockwise generation.",
+    )
+    generate.add_argument(
+        "--continuation",
+        type=Path,
+        default=None,
+        help="Optional audio file to continue from (requires --blockwise).",
+    )
     generate.add_argument("--no-trim", action="store_true", help="Disable latent tail trimming")
     generate.add_argument("--trim-mode", choices=("latent", "energy", "f0"), default="latent", help="Tail trimming mode")
     generate.add_argument("--verbose", action="store_true", help="Show progress and timing")
@@ -97,6 +114,19 @@ def _run_info(weights_dir: Path) -> int:
 
 
 def _run_generate(args: argparse.Namespace) -> int:
+    def _parse_block_sizes(value: str) -> list[int]:
+        parts = [p.strip() for p in str(value).split(",") if p.strip()]
+        if not parts:
+            raise ValueError("--blockwise must provide at least one block size.")
+        sizes: list[int] = []
+        for part in parts:
+            try:
+                size = int(part)
+            except ValueError as exc:
+                raise ValueError(f"Invalid --blockwise size '{part}'. Expected integers like 128,128,64.") from exc
+            sizes.append(size)
+        return sizes
+
     def _resolve_cli_truncation(value: str, *, sequence_length: int) -> float | None:
         raw = str(value).strip().lower()
         if raw == "auto":
@@ -104,12 +134,19 @@ def _run_generate(args: argparse.Namespace) -> int:
         out = float(value)
         return out
 
+    block_sizes = _parse_block_sizes(args.blockwise) if args.blockwise is not None else None
+    if args.continuation is not None and block_sizes is None:
+        raise ValueError("--continuation requires --blockwise.")
     if args.force_speaker and args.speaker is None:
         raise ValueError("--force-speaker requires --speaker.")
     steps = int(args.steps)
-    truncation_factor = _resolve_cli_truncation(args.truncation_factor, sequence_length=int(args.max_length))
+    if block_sizes is None:
+        sequence_length = int(args.max_length)
+    else:
+        sequence_length = int(sum(block_sizes))
+    truncation_factor = _resolve_cli_truncation(args.truncation_factor, sequence_length=sequence_length)
     if args.preset is not None:
-        steps, truncation_factor = resolve_quality_preset(args.preset, sequence_length=int(args.max_length))
+        steps, truncation_factor = resolve_quality_preset(args.preset, sequence_length=sequence_length)
 
     if steps < 1:
         raise ValueError("--steps must be >= 1.")
@@ -131,13 +168,22 @@ def _run_generate(args: argparse.Namespace) -> int:
             raise RuntimeError(
                 f"Internal error: speaker sample rate mismatch ({sample_rate} != {model.config.sample_rate})."
             )
+    continuation_audio = None
+    if args.continuation is not None:
+        continuation_audio, sample_rate = load_audio(args.continuation, target_sample_rate=model.config.sample_rate)
+        if sample_rate != model.config.sample_rate:
+            raise RuntimeError(
+                f"Internal error: continuation sample rate mismatch ({sample_rate} != {model.config.sample_rate})."
+            )
+        print("WARNING: --text must include the full text of the continuation audio, not just the new portion.")
 
     progress_bar = None
     progress_callback = None
+    total_steps = steps if block_sizes is None else steps * len(block_sizes)
     if args.verbose:
         from tqdm import tqdm
 
-        progress_bar = tqdm(total=steps, desc="Diffusion", unit="step")
+        progress_bar = tqdm(total=total_steps, desc="Diffusion", unit="step")
 
         def _on_step(done: int, total: int, _t: float, _cfg_active: bool) -> None:
             if progress_bar is not None:
@@ -146,22 +192,45 @@ def _run_generate(args: argparse.Namespace) -> int:
                 progress_bar.refresh()
 
         progress_callback = _on_step
+    resolved_cfg_speaker = float(args.cfg_speaker) if args.cfg_speaker is not None else (5.0 if block_sizes is not None else 8.0)
 
     t0 = time.perf_counter()
-    audio = model.generate(
-        text=args.text,
-        speaker_audio=speaker_audio,
-        sequence_length=args.max_length,
-        seed=args.seed,
-        num_steps=steps,
-        cfg_scale_text=args.cfg_text,
-        cfg_scale_speaker=args.cfg_speaker,
-        truncation_factor=truncation_factor,
-        speaker_kv_scale=(float(args.speaker_scale) if args.force_speaker else None),
-        trim_latents=not bool(args.no_trim),
-        trim_mode=args.trim_mode,
-        progress_callback=progress_callback,
-    )
+    if block_sizes is None:
+        audio = model.generate(
+            text=args.text,
+            speaker_audio=speaker_audio,
+            sequence_length=args.max_length,
+            seed=args.seed,
+            num_steps=steps,
+            cfg_scale_text=args.cfg_text,
+            cfg_scale_speaker=resolved_cfg_speaker,
+            truncation_factor=truncation_factor,
+            speaker_kv_scale=(float(args.speaker_scale) if args.force_speaker else None),
+            trim_latents=not bool(args.no_trim),
+            trim_mode=args.trim_mode,
+            progress_callback=progress_callback,
+        )
+    else:
+        def _on_block_complete(block_idx: int, total_blocks: int, _block_audio) -> None:
+            if args.verbose:
+                print(f"Completed block {block_idx + 1}/{total_blocks}")
+
+        audio = model.generate_blockwise(
+            text=args.text,
+            block_sizes=block_sizes,
+            speaker_audio=speaker_audio,
+            continuation_audio=continuation_audio,
+            seed=args.seed,
+            num_steps=steps,
+            cfg_scale_text=args.cfg_text,
+            cfg_scale_speaker=resolved_cfg_speaker,
+            truncation_factor=truncation_factor,
+            speaker_kv_scale=(float(args.speaker_scale) if args.force_speaker else None),
+            trim_latents=not bool(args.no_trim),
+            trim_mode=args.trim_mode,
+            progress_callback=progress_callback,
+            on_block_complete=_on_block_complete if args.verbose else None,
+        )
     elapsed = time.perf_counter() - t0
 
     if progress_bar is not None:

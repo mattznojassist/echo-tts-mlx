@@ -68,6 +68,29 @@ def test_convert_dit_prunes_blockwise_keys(tmp_path: Path) -> None:
 
 
 @pytest.mark.skipif(not HAS_TORCH, reason="torch not installed")
+def test_convert_dit_include_blockwise_keeps_keys(tmp_path: Path) -> None:
+    src = tmp_path / "dit_src.safetensors"
+    out = tmp_path / "dit_out.safetensors"
+
+    state = {
+        "in_proj.weight": np.ones((2, 2), dtype=np.float32),
+        "latent_encoder.weight": np.full((2, 2), 2.0, dtype=np.float32),
+        "blocks.0.attention.wk_latent.weight": np.full((2, 2), 3.0, dtype=np.float32),
+        "blocks.0.attention.wk_text.weight": np.full((2, 2), 4.0, dtype=np.float32),
+    }
+    save_file_np(state, str(src))
+
+    summary, mapping = _convert_dit(src, out, target_dtype="float16", prune_blockwise=False)
+    assert summary["dit_pruned"] == 0
+    assert summary["dit_written"] == 4
+    assert not [m for m in mapping["dit"] if m["action"] == "prune_blockwise"]
+
+    with safe_open(str(out), framework="np") as f:
+        keys = sorted(f.keys())
+        assert keys == sorted(state.keys())
+
+
+@pytest.mark.skipif(not HAS_TORCH, reason="torch not installed")
 def test_convert_dac_folds_new_and_old_weight_norm(tmp_path: Path) -> None:
     src = tmp_path / "dac_src.safetensors"
     out = tmp_path / "dac_out.safetensors"
@@ -263,3 +286,40 @@ def test_conversion_main_accepts_new_quantize_modes(tmp_path: Path, monkeypatch:
         ]
     )
     assert rc == 0
+
+
+def test_conversion_main_include_blockwise_disables_pruning(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pca_src = tmp_path / "pca_src.safetensors"
+    save_file_np(
+        {
+            "pca_components": np.ones((2, 4), dtype=np.float32),
+            "pca_mean": np.zeros((4,), dtype=np.float32),
+            "latent_scale": np.array([1.0], dtype=np.float32),
+        },
+        str(pca_src),
+    )
+
+    seen: dict[str, bool] = {}
+
+    def _fake_convert_weights(*, settings, **_kwargs):  # type: ignore[no-untyped-def]
+        seen["prune_blockwise"] = bool(settings.prune_blockwise)
+        return {"output_dir": str(tmp_path / "out"), "outputs": {}, "summary": {}}
+
+    monkeypatch.setattr("echo_tts_mlx.conversion.convert_weights", _fake_convert_weights)
+
+    rc = conversion_main(
+        [
+            "--components",
+            "pca",
+            "--pca",
+            str(pca_src),
+            "--output",
+            str(tmp_path / "out"),
+            "--include-blockwise",
+        ]
+    )
+    assert rc == 0
+    assert seen["prune_blockwise"] is False

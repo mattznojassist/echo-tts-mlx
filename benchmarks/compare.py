@@ -39,6 +39,12 @@ def _fmt_s(value_s: float | None) -> str:
     return f"{value_s:.2f}s"
 
 
+def _fmt_ratio(value: float | None) -> str:
+    if value is None:
+        return "-"
+    return f"{value:.2f}x"
+
+
 def _print_tier1(baseline: dict[str, Any], current: dict[str, Any]) -> None:
     keys = sorted(set(baseline.keys()) | set(current.keys()))
     if not keys:
@@ -100,6 +106,55 @@ def _print_tier3(baseline: dict[str, Any], current: dict[str, Any]) -> None:
     print()
 
 
+def _print_blockwise_vs_standard(baseline_tier2: dict[str, Any], current_tier2: dict[str, Any]) -> None:
+    baseline = baseline_tier2.get("bench_blockwise_vs_standard")
+    current = current_tier2.get("bench_blockwise_vs_standard")
+    if not isinstance(baseline, dict) or not isinstance(current, dict):
+        return
+    if "skipped" in baseline or "skipped" in current:
+        return
+
+    print("Blockwise vs Standard (Tier 2):")
+    print(
+        f"{'config':30} {'base ovh':>10} {'curr ovh':>10} {'ovh Δ':>10} "
+        f"{'base ttfb':>10} {'curr ttfb':>10} {'ttfb Δ':>10}"
+    )
+
+    frame_keys = sorted(set(baseline.keys()) | set(current.keys()))
+    for frame_key in frame_keys:
+        b_cfgs = baseline.get(frame_key, {}).get("configs", {})
+        c_cfgs = current.get(frame_key, {}).get("configs", {})
+        config_keys = sorted(set(b_cfgs.keys()) | set(c_cfgs.keys()))
+        for config_key in config_keys:
+            b = b_cfgs.get(config_key, {})
+            c = c_cfgs.get(config_key, {})
+            b_overhead = b.get("overhead_ratio")
+            c_overhead = c.get("overhead_ratio")
+            b_speedup = b.get("ttfb_speedup")
+            c_speedup = c.get("ttfb_speedup")
+
+            overhead_delta = (
+                _pct_change(baseline=float(b_overhead), current=float(c_overhead))
+                if b_overhead is not None and c_overhead is not None
+                else 0.0
+            )
+            speedup_delta = (
+                _pct_change(baseline=float(b_speedup), current=float(c_speedup))
+                if b_speedup is not None and c_speedup is not None
+                else 0.0
+            )
+            icon = "❌" if overhead_delta > 10.0 else ("⚠️" if overhead_delta > 5.0 else "")
+            overhead_delta_str = f"{overhead_delta:+.1f}% {icon}".rstrip()
+            speedup_delta_str = f"{speedup_delta:+.1f}%"
+
+            label = f"{frame_key}/{config_key}"
+            print(
+                f"{label:30} {_fmt_ratio(b_overhead):>10} {_fmt_ratio(c_overhead):>10} {overhead_delta_str:>10} "
+                f"{_fmt_ratio(b_speedup):>10} {_fmt_ratio(c_speedup):>10} {speedup_delta_str:>10}"
+            )
+    print()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Compare two benchmark_results.json files")
     parser.add_argument("baseline", type=Path, help="Baseline JSON report")
@@ -110,7 +165,10 @@ def main(argv: list[str] | None = None) -> int:
     cur = _load(args.current)
 
     _print_tier1(base.get("tier1", {}), cur.get("tier1", {}))
-    _print_tier2(base.get("tier2", {}), cur.get("tier2", {}))
+    base_tier2 = base.get("tier2", {})
+    cur_tier2 = cur.get("tier2", {})
+    _print_tier2(base_tier2, cur_tier2)
+    _print_blockwise_vs_standard(base_tier2, cur_tier2)
     _print_tier3(base.get("tier3", {}), cur.get("tier3", {}))
 
     print("Thresholds: ✅ >2% improvement, ⚠️ >5% regression, ❌ >10% regression")

@@ -25,6 +25,23 @@ class SamplerConfig:
     speaker_kv_min_t: float | None = None
 
 
+@dataclass(frozen=True)
+class BlockwiseSamplerConfig:
+    """Configuration for blockwise Euler sampling."""
+
+    block_sizes: list[int]
+    num_steps: int = 32
+    cfg_scale_text: float = 3.0
+    cfg_scale_speaker: float = 5.0
+    cfg_min_t: float = 0.5
+    cfg_max_t: float = 1.0
+    truncation_factor: float | None = 0.8
+    init_scale: float = 0.999
+    speaker_kv_scale: float | None = None
+    speaker_kv_max_layers: int | None = None
+    speaker_kv_min_t: float | None = None
+
+
 def build_timestep_schedule(num_steps: int, *, init_scale: float = 0.999) -> np.ndarray:
     """Return sampling schedule `(num_steps + 1,)` from 1.0 to 0.0, scaled by `init_scale`."""
     if num_steps < 1:
@@ -78,6 +95,76 @@ def sample_euler_cfg_independent_guidances(
             on_step(i + 1, config.num_steps, t, cfg_active)
 
     return x_t
+
+
+def sample_blockwise_euler_cfg(
+    *,
+    prefix_latent,
+    continuation_length: int,
+    config: BlockwiseSamplerConfig,
+    make_noise: Callable[[int], object],
+    build_latent_kv: Callable[[object], tuple[object, object]],
+    predict_velocity: Callable[[object, float, bool, int, object, object], object],
+    eval_step: Callable[[object], None] | None = None,
+    on_block_start: Callable[[int, int, int], None] | None = None,
+    on_speaker_kv_scale_reversal: Callable[[], None] | None = None,
+    on_step: Callable[[int, int, float, bool], None] | None = None,
+    on_block_complete: Callable[[int, int, object], None] | None = None,
+):
+    """Run blockwise Euler integration over sequential latent blocks."""
+    if not config.block_sizes:
+        raise ValueError("block_sizes must not be empty.")
+    if any(int(size) <= 0 for size in config.block_sizes):
+        raise ValueError("All block sizes must be > 0.")
+
+    total_blocks = len(config.block_sizes)
+    total_steps = int(config.num_steps) * total_blocks
+    global_step = 0
+    start_pos = int(continuation_length)
+    t_schedule = build_timestep_schedule(config.num_steps, init_scale=config.init_scale)
+
+    for block_idx, block_size in enumerate(config.block_sizes):
+        if on_block_start is not None:
+            on_block_start(block_idx, total_blocks, start_pos)
+
+        kv_latent_full, kv_latent_cond = build_latent_kv(prefix_latent)
+        x_t = make_noise(int(block_size))
+        if config.truncation_factor is not None:
+            x_t = x_t * float(config.truncation_factor)
+
+        scale_reversed = False
+        for i in range(config.num_steps):
+            t = float(t_schedule[i])
+            t_next = float(t_schedule[i + 1])
+            cfg_active = config.cfg_min_t <= t <= config.cfg_max_t
+
+            if (
+                not scale_reversed
+                and config.speaker_kv_scale is not None
+                and config.speaker_kv_min_t is not None
+                and t_next < config.speaker_kv_min_t <= t
+            ):
+                if on_speaker_kv_scale_reversal is not None:
+                    on_speaker_kv_scale_reversal()
+                scale_reversed = True
+
+            v_pred = predict_velocity(x_t, t, cfg_active, start_pos, kv_latent_full, kv_latent_cond)
+            x_t = x_t + v_pred * (t_next - t)
+
+            if eval_step is not None:
+                eval_step(x_t)
+            global_step += 1
+            if on_step is not None:
+                on_step(global_step, total_steps, t, cfg_active)
+
+        block_start = start_pos
+        block_end = block_start + int(block_size)
+        prefix_latent[:, block_start:block_end, :] = x_t
+        if on_block_complete is not None:
+            on_block_complete(block_idx, total_blocks, x_t)
+        start_pos = block_end
+
+    return prefix_latent
 
 
 def find_flattening_point(

@@ -7,6 +7,7 @@ import importlib
 from pathlib import Path
 import shutil
 from typing import Any
+import warnings
 
 import numpy as np
 
@@ -14,7 +15,14 @@ from .autoencoder import MlxFishS1DAC
 from .config import ModelConfig, load_model_config
 from .model import MlxEchoDiT, save_quantize_config
 from .pca import PCAState, load_pca_state
-from .sampler import SamplerConfig, find_content_boundary, find_flattening_point, sample_euler_cfg_independent_guidances
+from .sampler import (
+    BlockwiseSamplerConfig,
+    SamplerConfig,
+    find_content_boundary,
+    find_flattening_point,
+    sample_blockwise_euler_cfg,
+    sample_euler_cfg_independent_guidances,
+)
 from .tokenizer import tokenize
 from .utils import save_audio as save_audio_file
 
@@ -96,6 +104,24 @@ def resolve_quality_preset(name: str, *, sequence_length: int | None = None) -> 
     else:
         truncation = float(truncation_raw)
     return int(cfg["num_steps"]), truncation
+
+
+def _normalize_block_sizes(block_sizes: list[int] | tuple[int, ...], *, patch_size: int) -> list[int]:
+    sizes = [int(x) for x in block_sizes]
+    if not sizes:
+        raise ValueError("block_sizes must not be empty.")
+    if any(size <= 0 for size in sizes):
+        raise ValueError("All block sizes must be > 0.")
+    if any(size < patch_size for size in sizes):
+        raise ValueError(f"All block sizes must be >= {patch_size} latent frames.")
+    if any(size < 32 for size in sizes):
+        warnings.warn("Block sizes < 32 may degrade quality.", stacklevel=2)
+    if any(size % patch_size != 0 for size in sizes):
+        warnings.warn(
+            f"Block sizes not divisible by patch size ({patch_size}) will be zero-padded in latent encoder.",
+            stacklevel=2,
+        )
+    return sizes
 
 
 class EchoTTS:
@@ -485,6 +511,288 @@ class EchoTTS:
         )
         mx.eval(latents)
         return latents
+
+    def encode_continuation(
+        self,
+        *,
+        audio: Any | None = None,
+        latents: Any | None = None,
+    ) -> tuple[Any, int]:
+        """Encode continuation input to `(1, T, 80)` latents and return `(latents, length)`."""
+        mx = self.mx
+        if audio is not None and latents is not None:
+            raise ValueError("Pass either audio or latents for continuation, not both.")
+        if audio is None and latents is None:
+            raise ValueError("One of audio or latents must be provided for continuation.")
+
+        patch = int(self.config.speaker_patch_size)
+
+        if latents is not None:
+            cont = self._to_mx_array(latents, dtype=mx.float32)
+            if cont.ndim == 2:
+                cont = mx.reshape(cont, (1, cont.shape[0], cont.shape[1]))
+            if cont.ndim != 3 or int(cont.shape[0]) != 1 or int(cont.shape[2]) != self.config.latent_size:
+                raise ValueError(
+                    f"continuation_latents must have shape (1, T, {self.config.latent_size}) or (T, {self.config.latent_size}), "
+                    f"got {tuple(cont.shape)}"
+                )
+            t = min(int(cont.shape[1]), int(self.config.max_latent_length))
+            trim_to = t - (t % patch)
+            if trim_to <= 0:
+                raise ValueError("Continuation latents are too short after patch-size trimming.")
+            if trim_to != t:
+                warnings.warn(
+                    f"Continuation length trimmed from {t} to {trim_to} frames for patch alignment.",
+                    stacklevel=2,
+                )
+            cont = cont[:, :trim_to, :]
+            mx.eval(cont)
+            return cont, trim_to
+
+        audio_norm = self._normalize_audio(audio)
+        max_samples = self.config.max_latent_length * self.config.ae_downsample_factor
+        audio_norm = audio_norm[..., :max_samples]
+        total_samples = int(audio_norm.shape[-1])
+        if total_samples < self.config.ae_downsample_factor:
+            raise ValueError(
+                f"continuation_audio too short: need at least {self.config.ae_downsample_factor} samples, got {total_samples}"
+            )
+
+        chunk_samples = self.config.max_latent_length * self.config.ae_downsample_factor
+        actual_length = min(total_samples // self.config.ae_downsample_factor, self.config.max_latent_length)
+
+        z_chunks: list[Any] = []
+        for start in range(0, total_samples, chunk_samples):
+            chunk = audio_norm[..., start : start + chunk_samples]
+            if chunk.shape[-1] < chunk_samples:
+                pad = chunk_samples - int(chunk.shape[-1])
+                chunk = np.pad(chunk, ((0, 0), (0, 0), (0, pad)))
+            z_q, _, _ = self.autoencoder.encode_zq(chunk)
+            mx.eval(z_q)
+            z_chunks.append(z_q)
+
+        if not z_chunks:
+            raise ValueError("Failed to produce continuation latents from empty audio input.")
+
+        z_q = z_chunks[0] if len(z_chunks) == 1 else mx.concatenate(z_chunks, axis=-1)
+        z_q = z_q[:, :, :actual_length]
+        cont = self.pca_encode(z_q)
+
+        trim_to = actual_length - (actual_length % patch)
+        if trim_to <= 0:
+            raise ValueError("Continuation audio produced fewer than one patch after trimming.")
+        if trim_to != actual_length:
+            warnings.warn(
+                f"Continuation length trimmed from {actual_length} to {trim_to} frames for patch alignment.",
+                stacklevel=2,
+            )
+        cont = cont[:, :trim_to, :]
+        mx.eval(cont)
+        return cont, trim_to
+
+    def generate_blockwise(
+        self,
+        *,
+        text: str,
+        block_sizes: list[int],
+        speaker_latents: Any | None = None,
+        speaker_audio: Any | None = None,
+        speaker_mask: Any | None = None,
+        continuation_audio: Any | None = None,
+        continuation_latents: Any | None = None,
+        seed: int | None = 0,
+        num_steps: int = 32,
+        cfg_scale_text: float = 3.0,
+        cfg_scale_speaker: float = 5.0,
+        cfg_min_t: float = 0.5,
+        cfg_max_t: float = 1.0,
+        truncation_factor: float | None = 0.8,
+        speaker_kv_scale: float | None = None,
+        speaker_kv_max_layers: int | None = None,
+        speaker_kv_min_t: float | None = None,
+        trim_latents: bool = True,
+        trim_mode: str = "latent",
+        return_latents: bool = False,
+        on_block_complete: Callable[[int, int, Any], None] | None = None,
+        progress_callback: Callable[[int, int, float, bool], None] | None = None,
+    ):
+        """Generate waveform from text using sequential blockwise latent sampling."""
+        mx = self.mx
+        if not self.model.has_blockwise_modules:
+            raise RuntimeError(
+                "Blockwise generation requires weights converted with --include-blockwise. "
+                "Re-run: echo-tts-mlx convert --include-blockwise ..."
+            )
+        if num_steps < 1:
+            raise ValueError("num_steps must be >= 1.")
+
+        patch = int(self.config.speaker_patch_size)
+        blocks = _normalize_block_sizes(block_sizes, patch_size=patch)
+        total_new_frames = int(sum(blocks))
+
+        use_continuation = continuation_audio is not None or continuation_latents is not None
+        if continuation_audio is not None and continuation_latents is not None:
+            raise ValueError("Pass either continuation_audio or continuation_latents, not both.")
+
+        continuation = None
+        continuation_len = 0
+        if use_continuation:
+            continuation, continuation_len = self.encode_continuation(
+                audio=continuation_audio,
+                latents=continuation_latents,
+            )
+
+        total_frames = continuation_len + total_new_frames
+        if total_frames > int(self.config.max_latent_length):
+            raise ValueError(
+                f"continuation_length + sum(block_sizes) must be <= {self.config.max_latent_length}, got {total_frames}"
+            )
+
+        text_ids, text_mask = self.prepare_text(text)
+        use_speaker = speaker_latents is not None or speaker_audio is not None
+        if not use_speaker and speaker_mask is not None:
+            raise ValueError("speaker_mask was provided without speaker latents/audio.")
+        if not use_speaker and speaker_kv_scale is not None:
+            raise ValueError("speaker_kv_scale requires speaker conditioning.")
+
+        kv_text_cond, text_k_mask = self.model.get_kv_cache_text(text_ids, text_mask)
+
+        if use_speaker:
+            speaker_latents, speaker_mask = self.prepare_speaker_latents(
+                speaker_latents=speaker_latents,
+                speaker_audio=speaker_audio,
+                speaker_mask=speaker_mask,
+            )
+        else:
+            speaker_latents = mx.zeros((1, 4, self.config.latent_size), dtype=mx.float32)
+            speaker_mask = mx.zeros((1, 4), dtype=mx.bool_)
+
+        kv_speaker_cond, speaker_k_mask = self.model.get_kv_cache_speaker(speaker_latents, speaker_mask)
+        kv_text_full = self._repeat_kv_cache(kv_text_cond, repeats=3)
+
+        text_mask_batch = mx.concatenate(
+            [text_k_mask, mx.zeros_like(text_k_mask), text_k_mask],
+            axis=0,
+        )
+        speaker_mask_batch = mx.concatenate(
+            [speaker_k_mask, speaker_k_mask, mx.zeros_like(speaker_k_mask)],
+            axis=0,
+        )
+
+        prefix_latent = mx.zeros((1, total_frames, self.config.latent_size), dtype=mx.float32)
+        if continuation is not None:
+            prefix_latent[:, :continuation_len, :] = continuation
+
+        if seed is not None:
+            mx.random.seed(seed)
+
+        sampler_cfg = BlockwiseSamplerConfig(
+            block_sizes=blocks,
+            num_steps=num_steps,
+            cfg_scale_text=cfg_scale_text,
+            cfg_scale_speaker=cfg_scale_speaker,
+            cfg_min_t=cfg_min_t,
+            cfg_max_t=cfg_max_t,
+            truncation_factor=truncation_factor,
+            speaker_kv_scale=speaker_kv_scale,
+            speaker_kv_max_layers=speaker_kv_max_layers,
+            speaker_kv_min_t=speaker_kv_min_t,
+        )
+
+        kv_speaker_full = self._repeat_kv_cache(kv_speaker_cond, repeats=3)
+
+        def _apply_speaker_scale_for_block() -> None:
+            nonlocal kv_speaker_full
+            if speaker_kv_scale is None:
+                return
+            self._scale_kv_cache(
+                kv_speaker_cond,
+                float(speaker_kv_scale),
+                max_layers=speaker_kv_max_layers,
+            )
+            kv_speaker_full = self._repeat_kv_cache(kv_speaker_cond, repeats=3)
+
+        def _reverse_speaker_scale() -> None:
+            nonlocal kv_speaker_full
+            if speaker_kv_scale is None:
+                return
+            self._scale_kv_cache(
+                kv_speaker_cond,
+                1.0 / float(speaker_kv_scale),
+                max_layers=speaker_kv_max_layers,
+            )
+            kv_speaker_full = self._repeat_kv_cache(kv_speaker_cond, repeats=3)
+
+        def _build_latent_kv(full_prefix):
+            kv_latent_cond = self.model.get_kv_cache_latent(full_prefix)
+            kv_latent_full = self._repeat_kv_cache(kv_latent_cond, repeats=3)
+            return kv_latent_full, kv_latent_cond
+
+        def _make_noise(block_size: int):
+            return mx.random.normal((1, block_size, self.config.latent_size), dtype=mx.float32)
+
+        def _predict_velocity(x_cur, t: float, cfg_active: bool, start_pos: int, kv_latent_full, kv_latent_cond):
+            if cfg_active:
+                x_batch = mx.concatenate([x_cur, x_cur, x_cur], axis=0)
+                t_batch = mx.array([t, t, t], dtype=x_cur.dtype)
+                out = self.model.forward(
+                    x_batch,
+                    t_batch,
+                    kv_text=kv_text_full,
+                    kv_speaker=kv_speaker_full,
+                    text_mask=text_mask_batch,
+                    speaker_mask=speaker_mask_batch,
+                    start_pos=start_pos,
+                    kv_latent=kv_latent_full,
+                )
+                v_cond, v_uncond_text, v_uncond_speaker = mx.split(out, 3, axis=0)
+                return (
+                    v_cond
+                    + sampler_cfg.cfg_scale_text * (v_cond - v_uncond_text)
+                    + sampler_cfg.cfg_scale_speaker * (v_cond - v_uncond_speaker)
+                )
+
+            t_single = mx.array([t], dtype=x_cur.dtype)
+            return self.model.forward(
+                x_cur,
+                t_single,
+                kv_text=kv_text_cond,
+                kv_speaker=kv_speaker_cond,
+                text_mask=text_k_mask,
+                speaker_mask=speaker_k_mask,
+                start_pos=start_pos,
+                kv_latent=kv_latent_cond,
+            )
+
+        def _on_block_done(block_idx: int, total_blocks: int, block_latents: Any) -> None:
+            if on_block_complete is None:
+                return
+            block_audio = self.decode_latents(block_latents, trim_latents=False)
+            on_block_complete(block_idx, total_blocks, block_audio)
+
+        latents = sample_blockwise_euler_cfg(
+            prefix_latent=prefix_latent,
+            continuation_length=continuation_len,
+            config=sampler_cfg,
+            make_noise=_make_noise,
+            build_latent_kv=_build_latent_kv,
+            predict_velocity=_predict_velocity,
+            eval_step=lambda arr: mx.eval(arr),
+            on_block_start=lambda _idx, _total, _start: _apply_speaker_scale_for_block(),
+            on_speaker_kv_scale_reversal=_reverse_speaker_scale,
+            on_step=progress_callback,
+            on_block_complete=_on_block_done,
+        )
+
+        mx.eval(latents)
+        audio = self.decode_latents(
+            latents,
+            trim_latents=trim_latents,
+            trim_mode=trim_mode,
+        )
+        if return_latents:
+            return audio, latents
+        return audio
 
     def decode_latents(
         self,

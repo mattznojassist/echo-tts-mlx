@@ -476,6 +476,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--prune-blockwise", dest="prune_blockwise", action="store_true", default=True)
     p.add_argument("--no-prune-blockwise", dest="prune_blockwise", action="store_false")
     p.add_argument(
+        "--include-blockwise",
+        dest="prune_blockwise",
+        action="store_false",
+        help="Include latent_encoder/wk_latent/wv_latent weights (equivalent to --no-prune-blockwise)",
+    )
+    p.add_argument(
         "--components",
         default="dit,dac,pca",
         help="Comma-separated component list from: dit,dac,pca",

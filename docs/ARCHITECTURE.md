@@ -22,6 +22,7 @@ Speaker Audio → DAC Encode → Speaker Encoder → KV Cache ─┘
 | **PCA** | Dimensionality reduction (latent ↔ codec space) | `pca.py` |
 | **DAC (Autoencoder)** | Fish Speech S1-DAC, encode/decode 44.1kHz audio | `autoencoder.py` |
 | **Pipeline** | Orchestrates all components end-to-end | `pipeline.py` |
+| **Latent Encoder** | 14-block causal transformer, encodes prefix latents for blockwise generation | Part of `model.py` |
 
 ### Model Architecture
 
@@ -67,6 +68,32 @@ weights/quantized-8bit/
 ├── weight_map.json
 └── quantize_config.json     # Quantization metadata
 ```
+
+## Blockwise Generation
+
+Blockwise generation extends the standard whole-sequence diffusion to incremental block-by-block generation:
+
+```
+Text → Tokenizer → Text Encoder → KV Cache ─┐
+                                              │
+Speaker Audio → DAC Encode → Speaker Encoder → KV Cache ─┤
+                                              │
+Previous Blocks → Latent Encoder → KV Cache ──┤
+                                              ├→ DiT Diffusion (per block) → PCA Decode → DAC Decode → Audio
+                                              └─ Repeat for each block
+```
+
+The latent encoder (14 causal transformer blocks, same architecture as the speaker encoder) processes previously generated clean latents to provide context for subsequent blocks. Per-layer `wk_latent`/`wv_latent` projections produce KV caches that participate in 4-way joint attention: `[self, latent, text, speaker]`.
+
+Key properties:
+
+- Block sizes must sum to ≤ 640 latent frames
+- RoPE offset (`start_pos`) accumulates across blocks for positional continuity
+- Latent KV uses dilated RoPE positions (`[0, 4, 8, ...]`) with position-based causal masking
+- Supports audio continuations by prepending existing audio as a latent prefix
+- Enables streaming: S1-DAC decoder is fully causal, so each block can be decoded independently
+
+The blockwise weights (~788 MB at float16) are included in the upstream checkpoint but pruned by default during conversion. Use `--include-blockwise` during conversion to retain them.
 
 ## Performance Profile
 

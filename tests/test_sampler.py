@@ -6,9 +6,11 @@ import numpy as np
 import pytest
 
 from echo_tts_mlx.sampler import (
+    BlockwiseSamplerConfig,
     SamplerConfig,
     build_timestep_schedule,
     find_flattening_point,
+    sample_blockwise_euler_cfg,
     sample_euler_cfg_independent_guidances,
 )
 
@@ -198,6 +200,83 @@ def test_euler_no_reversal_without_config():
         on_speaker_kv_scale_reversal=on_reversal,
     )
     assert not reversal_called[0]
+
+
+def test_blockwise_sampler_basic_updates_prefix():
+    cfg = BlockwiseSamplerConfig(
+        block_sizes=[2, 3],
+        num_steps=2,
+        truncation_factor=0.5,
+        cfg_min_t=2.0,
+        cfg_max_t=2.0,  # CFG never active
+    )
+    prefix = np.zeros((1, 5, 80), dtype=np.float32)
+    starts_seen: list[int] = []
+    steps_seen: list[int] = []
+    build_calls = [0]
+
+    def make_noise(block_size: int):
+        return np.ones((1, block_size, 80), dtype=np.float32)
+
+    def build_latent_kv(_prefix):
+        build_calls[0] += 1
+        return "latent_full", "latent_cond"
+
+    def predict_velocity(x, _t, cfg_active, start_pos, kv_latent_full, kv_latent_cond):
+        assert not cfg_active
+        assert kv_latent_full == "latent_full"
+        assert kv_latent_cond == "latent_cond"
+        starts_seen.append(int(start_pos))
+        return np.zeros_like(x)
+
+    def on_step(done, _total, _t, _cfg):
+        steps_seen.append(int(done))
+
+    out = sample_blockwise_euler_cfg(
+        prefix_latent=prefix,
+        continuation_length=0,
+        config=cfg,
+        make_noise=make_noise,
+        build_latent_kv=build_latent_kv,
+        predict_velocity=predict_velocity,
+        on_step=on_step,
+    )
+
+    np.testing.assert_allclose(out[:, :2, :], 0.5, atol=1e-6)
+    np.testing.assert_allclose(out[:, 2:, :], 0.5, atol=1e-6)
+    assert build_calls[0] == 2
+    assert starts_seen[:2] == [0, 0]
+    assert starts_seen[2:] == [2, 2]
+    assert steps_seen == [1, 2, 3, 4]
+
+
+def test_blockwise_sampler_reversal_called_once_per_block():
+    cfg = BlockwiseSamplerConfig(
+        block_sizes=[2, 2, 2],
+        num_steps=2,
+        truncation_factor=None,
+        cfg_min_t=2.0,
+        cfg_max_t=2.0,
+        speaker_kv_scale=1.5,
+        speaker_kv_min_t=0.75,
+    )
+    reversals = [0]
+
+    def on_reversal():
+        reversals[0] += 1
+
+    out = sample_blockwise_euler_cfg(
+        prefix_latent=np.zeros((1, 6, 80), dtype=np.float32),
+        continuation_length=0,
+        config=cfg,
+        make_noise=lambda block_size: np.zeros((1, block_size, 80), dtype=np.float32),
+        build_latent_kv=lambda _prefix: ("latent_full", "latent_cond"),
+        predict_velocity=lambda x, _t, _cfg, _start, _kvf, _kvc: np.zeros_like(x),
+        on_speaker_kv_scale_reversal=on_reversal,
+    )
+
+    assert out.shape == (1, 6, 80)
+    assert reversals[0] == 3
 
 
 # ── find_flattening_point ──────────────────────────────────────────────────

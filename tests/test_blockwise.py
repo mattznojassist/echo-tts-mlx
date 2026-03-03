@@ -1,0 +1,394 @@
+"""Tests for blockwise generation — unit tests and integration tests."""
+
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+import subprocess
+import sys
+import warnings
+
+import numpy as np
+import pytest
+
+from echo_tts_mlx.pipeline import _normalize_block_sizes
+from echo_tts_mlx.sampler import BlockwiseSamplerConfig, sample_blockwise_euler_cfg
+
+
+# ── Guards ────────────────────────────────────────────────────────────────────
+
+WEIGHTS_DIR = Path("weights/converted")
+BLOCKWISE_WEIGHTS_DIR = Path("weights/converted-blockwise")
+HAS_BLOCKWISE = Path("weights/converted-blockwise/dit_weights.safetensors").exists()
+HAS_CONVERTED = (
+    (WEIGHTS_DIR / "config.json").exists()
+    and (WEIGHTS_DIR / "dit_weights.safetensors").exists()
+    and (WEIGHTS_DIR / "dac_weights.safetensors").exists()
+    and (WEIGHTS_DIR / "pca_state.safetensors").exists()
+)
+
+
+def _mlx_runtime_available() -> bool:
+    if importlib.util.find_spec("mlx") is None:
+        return False
+    proc = subprocess.run(
+        [sys.executable, "-c", "import mlx.core as mx; _ = mx.array([0], dtype=mx.float16)"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    return proc.returncode == 0
+
+
+HAS_MLX = _mlx_runtime_available()
+
+needs_blockwise = pytest.mark.skipif(not HAS_BLOCKWISE, reason="blockwise weights not present")
+needs_pruned = pytest.mark.skipif(not HAS_CONVERTED, reason="converted (pruned) weights not present")
+needs_mlx = pytest.mark.skipif(not HAS_MLX, reason="mlx not installed or runtime unavailable")
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# UNIT TESTS
+# ══════════════════════════════════════════════════════════════════════════════
+
+
+# ── Blockwise module detection ────────────────────────────────────────────────
+
+
+@needs_blockwise
+@needs_mlx
+def test_detect_blockwise_modules():
+    from echo_tts_mlx.model import MlxEchoDiT
+
+    model = MlxEchoDiT.from_pretrained(BLOCKWISE_WEIGHTS_DIR, dtype="float16")
+    assert model.has_blockwise_modules is True
+
+
+@needs_pruned
+@needs_mlx
+def test_detect_blockwise_modules_pruned():
+    from echo_tts_mlx.model import MlxEchoDiT
+
+    model = MlxEchoDiT.from_pretrained(WEIGHTS_DIR, dtype="float16")
+    assert model.has_blockwise_modules is False
+
+
+# ── Latent encoder forward shape ──────────────────────────────────────────────
+
+
+@needs_blockwise
+@needs_mlx
+def test_latent_encoder_forward_shape():
+    import mlx.core as mx
+
+    from echo_tts_mlx.model import MlxEchoDiT
+
+    model = MlxEchoDiT.from_pretrained(BLOCKWISE_WEIGHTS_DIR, dtype="float16")
+    prefix_latent = mx.zeros((1, 16, 80), dtype=mx.float32)
+    kv = model.get_kv_cache_latent(prefix_latent)
+
+    # 24 layers of KV pairs
+    assert len(kv) == 24
+    for k, v in kv:
+        # Input 16 frames / patch_size 4 = 4 patched positions
+        assert tuple(k.shape) == (1, 16, 4, 128), f"k shape mismatch: {tuple(k.shape)}"
+        assert tuple(v.shape) == (1, 16, 4, 128), f"v shape mismatch: {tuple(v.shape)}"
+        assert k.dtype == mx.float32
+        assert v.dtype == mx.float32
+
+
+# ── RoPE offset changes output ────────────────────────────────────────────────
+
+
+@needs_blockwise
+@needs_mlx
+def test_rope_offset_changes_output():
+    """start_pos=0 vs start_pos=64 should give different output from forward."""
+    import mlx.core as mx
+
+    from echo_tts_mlx.model import MlxEchoDiT
+
+    model = MlxEchoDiT.from_pretrained(BLOCKWISE_WEIGHTS_DIR, dtype="float16")
+
+    # Prepare minimal inputs
+    text_ids = mx.array([[1, 2, 3]], dtype=mx.int32)
+    text_mask = mx.ones((1, 3), dtype=mx.bool_)
+    kv_text, text_k_mask = model.get_kv_cache_text(text_ids, text_mask)
+
+    speaker_lat = mx.zeros((1, 4, 80), dtype=mx.float32)
+    speaker_mask = mx.ones((1, 4), dtype=mx.bool_)
+    kv_speaker, speaker_k_mask = model.get_kv_cache_speaker(speaker_lat, speaker_mask)
+
+    latents = mx.ones((1, 8, 80), dtype=mx.float32) * 0.1
+    timesteps = mx.array([0.5], dtype=mx.float32)
+
+    out0 = model.forward(
+        latents, timesteps,
+        kv_text=kv_text, kv_speaker=kv_speaker,
+        text_mask=text_k_mask, speaker_mask=speaker_k_mask,
+        start_pos=0,
+    )
+    mx.eval(out0)
+
+    out64 = model.forward(
+        latents, timesteps,
+        kv_text=kv_text, kv_speaker=kv_speaker,
+        text_mask=text_k_mask, speaker_mask=speaker_k_mask,
+        start_pos=64,
+    )
+    mx.eval(out64)
+
+    diff = float(mx.max(mx.abs(out0 - out64)))
+    assert diff > 1e-3, f"Outputs should differ with different start_pos, but max diff = {diff}"
+
+
+# ── Forward backward compatibility ────────────────────────────────────────────
+
+
+@needs_blockwise
+@needs_mlx
+def test_forward_backward_compat():
+    """forward() with kv_latent=None, start_pos=0 matches call without those args."""
+    import mlx.core as mx
+
+    from echo_tts_mlx.model import MlxEchoDiT
+
+    model = MlxEchoDiT.from_pretrained(BLOCKWISE_WEIGHTS_DIR, dtype="float16")
+
+    text_ids = mx.array([[1, 2, 3]], dtype=mx.int32)
+    text_mask = mx.ones((1, 3), dtype=mx.bool_)
+    kv_text, text_k_mask = model.get_kv_cache_text(text_ids, text_mask)
+
+    speaker_lat = mx.zeros((1, 4, 80), dtype=mx.float32)
+    speaker_mask = mx.ones((1, 4), dtype=mx.bool_)
+    kv_speaker, speaker_k_mask = model.get_kv_cache_speaker(speaker_lat, speaker_mask)
+
+    latents = mx.ones((1, 8, 80), dtype=mx.float32) * 0.1
+    timesteps = mx.array([0.5], dtype=mx.float32)
+
+    # Call with explicit defaults
+    out_explicit = model.forward(
+        latents, timesteps,
+        kv_text=kv_text, kv_speaker=kv_speaker,
+        text_mask=text_k_mask, speaker_mask=speaker_k_mask,
+        kv_latent=None, start_pos=0,
+    )
+    mx.eval(out_explicit)
+
+    # Call without blockwise args (same defaults)
+    out_default = model.forward(
+        latents, timesteps,
+        kv_text=kv_text, kv_speaker=kv_speaker,
+        text_mask=text_k_mask, speaker_mask=speaker_k_mask,
+    )
+    mx.eval(out_default)
+
+    np.testing.assert_allclose(
+        np.asarray(out_explicit), np.asarray(out_default),
+        atol=1e-5, rtol=1e-5,
+        err_msg="forward() with explicit kv_latent=None, start_pos=0 should match defaults",
+    )
+
+
+# ── Rotary at positions vs contiguous ─────────────────────────────────────────
+
+
+@needs_mlx
+def test_rotary_at_positions_vs_contiguous():
+    """_apply_rotary_at_positions with [0,1,2,...] matches mx.fast.rope(traditional=False, offset=0).
+
+    Note: _apply_rotary_at_positions uses the split-half convention (x[:D/2], x[D/2:]),
+    which corresponds to mx.fast.rope with traditional=False. The model's _apply_rotary
+    uses traditional=True (interleaved pairs) — a different but equally valid convention
+    for the decoder self-attention path.
+    """
+    import mlx.core as mx
+
+    from echo_tts_mlx.model import _apply_rotary_at_positions
+
+    mx.random.seed(99)
+    x = mx.random.normal((1, 4, 8, 128), dtype=mx.float32)
+    mx.eval(x)
+
+    # mx.fast.rope with traditional=False (split-half, same as custom impl)
+    out_fast = mx.fast.rope(x, dims=128, traditional=False, base=10000.0, scale=1.0, offset=0)
+    mx.eval(out_fast)
+
+    # Custom with contiguous positions
+    positions = mx.arange(8, dtype=mx.int32)
+    out_custom = _apply_rotary_at_positions(x, positions, mx)
+    mx.eval(out_custom)
+
+    np.testing.assert_allclose(
+        np.asarray(out_fast), np.asarray(out_custom),
+        atol=1e-4, rtol=1e-4,
+        err_msg="_apply_rotary_at_positions([0,1,2,...]) should match mx.fast.rope(traditional=False, offset=0)",
+    )
+
+
+# ── Encode continuation patch trim ───────────────────────────────────────────
+
+
+@needs_blockwise
+@needs_mlx
+def test_encode_continuation_patch_trim():
+    """Continuation latents (1,11,80) should trim to (1,8,80) for patch alignment."""
+    from echo_tts_mlx.pipeline import EchoTTS
+
+    pipeline = EchoTTS.from_pretrained(BLOCKWISE_WEIGHTS_DIR, dtype="float16")
+    latents = np.zeros((1, 11, 80), dtype=np.float32)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        cont, length = pipeline.encode_continuation(latents=latents)
+
+    assert length == 8
+    assert tuple(cont.shape) == (1, 8, 80)
+
+
+# ── Block size validation ─────────────────────────────────────────────────────
+
+
+def test_block_size_validation():
+    """_normalize_block_sizes rejects <4, warns <32."""
+    # Reject block size < 4 (patch_size=4)
+    with pytest.raises(ValueError, match="must be >= 4"):
+        _normalize_block_sizes([3, 32], patch_size=4)
+
+    with pytest.raises(ValueError, match="must be >= 4"):
+        _normalize_block_sizes([2], patch_size=4)
+
+    # Warn on block sizes < 32
+    with pytest.warns(UserWarning, match="Block sizes < 32"):
+        _normalize_block_sizes([16, 128], patch_size=4)
+
+    # Valid sizes pass without error
+    sizes = _normalize_block_sizes([32, 64, 128], patch_size=4)
+    assert sizes == [32, 64, 128]
+
+    # Empty block sizes rejected
+    with pytest.raises(ValueError, match="must not be empty"):
+        _normalize_block_sizes([], patch_size=4)
+
+    # Zero block size rejected
+    with pytest.raises(ValueError, match="must be > 0"):
+        _normalize_block_sizes([0, 32], patch_size=4)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# INTEGRATION TESTS
+# ══════════════════════════════════════════════════════════════════════════════
+
+
+@needs_blockwise
+@needs_mlx
+def test_generate_blockwise_produces_audio():
+    """Blockwise generation with block_sizes=[32,32], num_steps=2 produces non-silent audio."""
+    from echo_tts_mlx.pipeline import EchoTTS
+
+    pipeline = EchoTTS.from_pretrained(BLOCKWISE_WEIGHTS_DIR, dtype="float16")
+    audio = pipeline.generate_blockwise(
+        text="[S1] Hello, this is a blockwise test.",
+        block_sizes=[32, 32],
+        num_steps=2,
+        seed=42,
+        trim_latents=False,
+    )
+
+    audio_np = np.asarray(audio, dtype=np.float32).reshape(-1)
+    assert audio_np.size > 0, "Output audio should not be empty"
+    peak = float(np.max(np.abs(audio_np)))
+    assert peak > 1e-4, f"Audio should be non-silent, but peak amplitude = {peak}"
+
+
+@needs_blockwise
+@needs_mlx
+def test_blockwise_continuation_length_enforced():
+    """620-frame continuation + [32] blocks should exceed 640 max and raise ValueError."""
+    import mlx.core as mx
+
+    from echo_tts_mlx.pipeline import EchoTTS
+
+    pipeline = EchoTTS.from_pretrained(BLOCKWISE_WEIGHTS_DIR, dtype="float16")
+
+    # 620 frames of continuation + 32 block = 652 > 640
+    big_continuation = np.zeros((1, 620, 80), dtype=np.float32)
+    with pytest.raises(ValueError, match="must be <= 640"):
+        pipeline.generate_blockwise(
+            text="[S1] Overflow test.",
+            block_sizes=[32],
+            continuation_latents=big_continuation,
+            num_steps=2,
+            seed=0,
+        )
+
+
+@needs_blockwise
+@needs_mlx
+def test_blockwise_determinism():
+    """Same seed should produce identical output across two runs."""
+    from echo_tts_mlx.pipeline import EchoTTS
+
+    pipeline = EchoTTS.from_pretrained(BLOCKWISE_WEIGHTS_DIR, dtype="float16")
+
+    kwargs = dict(
+        text="[S1] Determinism check.",
+        block_sizes=[32, 32],
+        num_steps=2,
+        seed=123,
+        trim_latents=False,
+        return_latents=True,
+    )
+
+    audio1, latents1 = pipeline.generate_blockwise(**kwargs)
+    audio2, latents2 = pipeline.generate_blockwise(**kwargs)
+
+    np.testing.assert_allclose(
+        np.asarray(latents1), np.asarray(latents2),
+        atol=0, rtol=0,
+        err_msg="Blockwise generation should be deterministic with the same seed",
+    )
+
+
+@needs_blockwise
+@needs_mlx
+def test_blockwise_streaming_callback():
+    """on_block_complete should fire twice for block_sizes=[32, 32]."""
+    from echo_tts_mlx.pipeline import EchoTTS
+
+    pipeline = EchoTTS.from_pretrained(BLOCKWISE_WEIGHTS_DIR, dtype="float16")
+
+    callback_log: list[tuple[int, int]] = []
+
+    def on_block(block_idx: int, total_blocks: int, block_audio) -> None:
+        callback_log.append((block_idx, total_blocks))
+
+    pipeline.generate_blockwise(
+        text="[S1] Streaming callback test.",
+        block_sizes=[32, 32],
+        num_steps=2,
+        seed=0,
+        trim_latents=False,
+        on_block_complete=on_block,
+    )
+
+    assert len(callback_log) == 2, f"Expected 2 callbacks, got {len(callback_log)}"
+    assert callback_log[0] == (0, 2)
+    assert callback_log[1] == (1, 2)
+
+
+@needs_pruned
+@needs_mlx
+def test_blockwise_without_modules_raises():
+    """Pruned weights should raise RuntimeError on generate_blockwise."""
+    from echo_tts_mlx.pipeline import EchoTTS
+
+    pipeline = EchoTTS.from_pretrained(WEIGHTS_DIR, dtype="float16")
+
+    with pytest.raises(RuntimeError, match="Blockwise generation requires weights"):
+        pipeline.generate_blockwise(
+            text="[S1] Should fail.",
+            block_sizes=[32, 32],
+            num_steps=2,
+            seed=0,
+        )

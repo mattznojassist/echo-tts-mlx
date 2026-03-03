@@ -175,6 +175,74 @@ Then use `--weights weights/quantized-8bit` for subsequent generation.
 
 ---
 
+## Blockwise Generation
+
+Blockwise mode generates audio in sequential blocks, enabling streaming playback and audio continuations. It requires weights converted with `--include-blockwise`.
+
+### Setup
+
+```bash
+# Convert weights with blockwise modules included
+echo-tts-mlx convert \
+  --dit weights/upstream/dit_model.safetensors \
+  --dac weights/upstream/dac_model.safetensors \
+  --pca weights/upstream/pca_state.safetensors \
+  --output weights/converted-blockwise/ \
+  --include-blockwise
+```
+
+### Basic blockwise generation
+
+```bash
+echo-tts-mlx generate \
+  --text "[S1] Hello, this is blockwise generation." \
+  --weights weights/converted-blockwise/ \
+  --blockwise 128,128,64 \
+  --preset quality \
+  --output blockwise.wav
+```
+
+Block sizes are comma-separated latent frame counts. Their sum must be ≤ 640 (30 seconds). Recommended minimum per block: 32 frames (~1.5s).
+
+### Audio continuation
+
+Continue from existing audio by providing a reference file:
+
+```bash
+echo-tts-mlx generate \
+  --text "[S1] Hello world. How are you today?" \
+  --weights weights/converted-blockwise/ \
+  --blockwise 128,128 \
+  --continuation existing.wav \
+  --output continued.wav
+```
+
+**Important:** `--text` must include the full text of both the continuation audio and the new portion. If the continuation says "Hello world" and you want to generate "How are you today?", the text must be the full concatenation.
+
+### Python API
+
+```python
+from echo_tts_mlx import EchoTTS
+
+model = EchoTTS.from_pretrained("weights/converted-blockwise", dtype="float16")
+
+audio = model.generate_blockwise(
+    text="[S1] This is generated in blocks.",
+    block_sizes=[128, 128, 64],
+    num_steps=32,
+    cfg_scale_speaker=5.0,
+    seed=42,
+)
+
+model.save_audio(audio, "blockwise_output.wav")
+```
+
+### Performance notes
+
+Blockwise trades total throughput for lower time-to-first-audio. Each block runs its own full diffusion loop, so 2 blocks ≈ 2× total compute. Use standard mode for batch/offline generation; use blockwise for streaming or continuation use cases.
+
+---
+
 ## Text Formatting
 
 Echo-TTS uses [WhisperD](https://huggingface.co/jordand/whisper-d-v1a) text formatting:

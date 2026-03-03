@@ -26,6 +26,7 @@ class StandardCase:
     seq_length: int
     num_steps: int
     speaker_seconds: int | None
+    block_sizes: list[int] | None = None
 
 
 def build_standard_cases() -> list[StandardCase]:
@@ -36,6 +37,7 @@ def build_standard_cases() -> list[StandardCase]:
             seq_length=100,
             num_steps=32,
             speaker_seconds=None,
+            block_sizes=None,
         ),
         StandardCase(
             case_id="case_b",
@@ -46,6 +48,7 @@ def build_standard_cases() -> list[StandardCase]:
             seq_length=150,
             num_steps=32,
             speaker_seconds=5,
+            block_sizes=None,
         ),
         StandardCase(
             case_id="case_c",
@@ -57,6 +60,7 @@ def build_standard_cases() -> list[StandardCase]:
             seq_length=300,
             num_steps=32,
             speaker_seconds=10,
+            block_sizes=None,
         ),
         StandardCase(
             case_id="case_d",
@@ -68,6 +72,53 @@ def build_standard_cases() -> list[StandardCase]:
             seq_length=640,
             num_steps=32,
             speaker_seconds=10,
+            block_sizes=None,
+        ),
+    ]
+
+
+def build_blockwise_cases() -> list[StandardCase]:
+    standard = {case.case_id: case for case in build_standard_cases()}
+    return [
+        StandardCase(
+            case_id="case_a_bw",
+            text=standard["case_a"].text,
+            seq_length=100,
+            num_steps=32,
+            speaker_seconds=None,
+            block_sizes=[100],
+        ),
+        StandardCase(
+            case_id="case_b_bw",
+            text=standard["case_b"].text,
+            seq_length=150,
+            num_steps=32,
+            speaker_seconds=5,
+            block_sizes=[76, 76],
+        ),
+        StandardCase(
+            case_id="case_c_bw",
+            text=standard["case_c"].text,
+            seq_length=300,
+            num_steps=32,
+            speaker_seconds=10,
+            block_sizes=[128, 128, 44],
+        ),
+        StandardCase(
+            case_id="case_d_bw",
+            text=standard["case_d"].text,
+            seq_length=640,
+            num_steps=32,
+            speaker_seconds=10,
+            block_sizes=[160, 160, 160, 160],
+        ),
+        StandardCase(
+            case_id="case_d_bw_stream",
+            text=standard["case_d"].text,
+            seq_length=640,
+            num_steps=32,
+            speaker_seconds=10,
+            block_sizes=[64, 192, 192, 192],
         ),
     ]
 
@@ -228,6 +279,38 @@ class AbstractBenchmarkRunner(abc.ABC):
     ) -> np.ndarray:
         """Run one inference case and return mono waveform `(samples,)` float32."""
 
+    def run_case_blockwise(
+        self,
+        *,
+        text: str,
+        speaker_audio: np.ndarray | None,
+        block_sizes: list[int],
+        num_steps: int,
+        seed: int,
+        cfg_scale_text: float,
+        cfg_scale_speaker: float,
+        truncation_factor: float,
+    ) -> np.ndarray | tuple[np.ndarray, dict[str, Any]]:
+        raise NotImplementedError("blockwise cases are not supported by this runner")
+
+
+def _split_case_output(output: Any) -> tuple[np.ndarray, dict[str, Any]]:
+    if isinstance(output, tuple) and len(output) == 2 and isinstance(output[1], dict):
+        audio = np.asarray(output[0], dtype=np.float32).reshape(-1)
+        return audio, dict(output[1])
+    return np.asarray(output, dtype=np.float32).reshape(-1), {}
+
+
+def _base_case_id_for_blockwise(case_id: str) -> str | None:
+    mapping = {
+        "case_a_bw": "case_a",
+        "case_b_bw": "case_b",
+        "case_c_bw": "case_c",
+        "case_d_bw": "case_d",
+        "case_d_bw_stream": "case_d",
+    }
+    return mapping.get(case_id)
+
 
 def _build_metadata(
     *,
@@ -271,6 +354,7 @@ def run_cross_impl_suite(
     )
 
     tier3: dict[str, Any] = {}
+    standard_wall_times: dict[str, float] = {}
     for case in build_standard_cases():
         speaker_audio = _slice_seconds(
             reference_audio,
@@ -279,7 +363,7 @@ def run_cross_impl_suite(
         )
 
         t0 = time.perf_counter()
-        audio_a = runner.run_case(
+        output_a = runner.run_case(
             text=case.text,
             speaker_audio=speaker_audio,
             seq_length=case.seq_length,
@@ -291,7 +375,7 @@ def run_cross_impl_suite(
         )
         wall_time_s = time.perf_counter() - t0
 
-        audio_a = np.asarray(audio_a, dtype=np.float32).reshape(-1)
+        audio_a, extra_a = _split_case_output(output_a)
         audio_duration_s = float(audio_a.shape[0] / float(runner.sample_rate))
 
         result: dict[str, Any] = {
@@ -299,9 +383,12 @@ def run_cross_impl_suite(
             "realtime_factor": _safe_float(audio_duration_s / max(wall_time_s, 1e-12)),
             "audio_duration_s": _safe_float(audio_duration_s),
         }
+        for key, value in extra_a.items():
+            if isinstance(value, (float, int, np.floating, np.integer, bool)):
+                result[key] = _safe_float(value) if not isinstance(value, bool) else bool(value)
 
         if quality_checks:
-            audio_b = runner.run_case(
+            output_b = runner.run_case(
                 text=case.text,
                 speaker_audio=speaker_audio,
                 seq_length=case.seq_length,
@@ -311,7 +398,7 @@ def run_cross_impl_suite(
                 cfg_scale_speaker=runner.cfg_scale_speaker,
                 truncation_factor=runner.truncation_factor,
             )
-            audio_b = np.asarray(audio_b, dtype=np.float32).reshape(-1)
+            audio_b, _ = _split_case_output(output_b)
             checks = _quality_for_pair(
                 a=audio_a,
                 b=audio_b,
@@ -326,12 +413,89 @@ def run_cross_impl_suite(
             result["status"] = "PASS"
 
         tier3[case.case_id] = result
+        standard_wall_times[case.case_id] = float(result["wall_time_s"])
+
+    tier3_blockwise: dict[str, Any] = {}
+    blockwise_supported = True
+    for case in build_blockwise_cases():
+        speaker_audio = _slice_seconds(
+            reference_audio,
+            sample_rate=runner.sample_rate,
+            seconds=case.speaker_seconds,
+        )
+        if case.block_sizes is None:
+            continue
+
+        t0 = time.perf_counter()
+        try:
+            output_a = runner.run_case_blockwise(
+                text=case.text,
+                speaker_audio=speaker_audio,
+                block_sizes=list(case.block_sizes),
+                num_steps=case.num_steps,
+                seed=runner.seed,
+                cfg_scale_text=runner.cfg_scale_text,
+                cfg_scale_speaker=runner.cfg_scale_speaker,
+                truncation_factor=runner.truncation_factor,
+            )
+        except NotImplementedError as exc:
+            tier3_blockwise = {"skipped": str(exc) or "blockwise not supported"}
+            blockwise_supported = False
+            break
+        wall_time_s = time.perf_counter() - t0
+
+        audio_a, extra_a = _split_case_output(output_a)
+        audio_duration_s = float(audio_a.shape[0] / float(runner.sample_rate))
+        result = {
+            "wall_time_s": _safe_float(wall_time_s),
+            "realtime_factor": _safe_float(audio_duration_s / max(wall_time_s, 1e-12)),
+            "audio_duration_s": _safe_float(audio_duration_s),
+            "block_sizes": list(case.block_sizes),
+        }
+        for key, value in extra_a.items():
+            if isinstance(value, (float, int, np.floating, np.integer, bool)):
+                result[key] = _safe_float(value) if not isinstance(value, bool) else bool(value)
+
+        base_case_id = _base_case_id_for_blockwise(case.case_id)
+        if base_case_id is not None and base_case_id in standard_wall_times:
+            result["overhead_ratio"] = _safe_float(wall_time_s / max(standard_wall_times[base_case_id], 1e-12))
+
+        if quality_checks:
+            output_b = runner.run_case_blockwise(
+                text=case.text,
+                speaker_audio=speaker_audio,
+                block_sizes=list(case.block_sizes),
+                num_steps=case.num_steps,
+                seed=runner.seed,
+                cfg_scale_text=runner.cfg_scale_text,
+                cfg_scale_speaker=runner.cfg_scale_speaker,
+                truncation_factor=runner.truncation_factor,
+            )
+            audio_b, _ = _split_case_output(output_b)
+            checks = _quality_for_pair(
+                a=audio_a,
+                b=audio_b,
+                sample_rate=runner.sample_rate,
+                det_atol=det_atol,
+                det_rtol=det_rtol,
+            )
+            result.update(checks)
+            result["status"] = "PASS" if checks["quality_ok"] else "FAIL"
+        else:
+            result["quality_ok"] = True
+            result["status"] = "PASS"
+        tier3_blockwise[case.case_id] = result
+
+    if not blockwise_supported and "skipped" not in tier3_blockwise:
+        tier3_blockwise = {"skipped": "blockwise not supported"}
 
     report: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "metadata": _build_metadata(runner=runner, reference_meta=reference_meta),
         "tier3": tier3,
     }
+    if tier3_blockwise:
+        report["tier3_blockwise"] = tier3_blockwise
     validate_cross_impl_report(report)
     return report
 

@@ -97,6 +97,23 @@ def test_generate_requires_speaker_with_force_flag(capsys: pytest.CaptureFixture
     assert "requires --speaker" in captured.err
 
 
+def test_generate_continuation_requires_blockwise(capsys: pytest.CaptureFixture[str]) -> None:
+    rc = main(
+        [
+            "generate",
+            "--text",
+            "hello",
+            "--output",
+            "tmp.wav",
+            "--continuation",
+            "existing.wav",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert "requires --blockwise" in captured.err
+
+
 def test_generate_preset_overrides_steps_and_truncation(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -188,6 +205,55 @@ def test_generate_accepts_auto_truncation_factor(
     _ = capsys.readouterr()
     assert rc == 0
     assert seen["truncation_factor"] == pytest.approx(0.73)
+
+
+def test_generate_blockwise_routes_and_uses_default_cfg_speaker(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: dict[str, object] = {}
+
+    class _FakePipeline:
+        class _Cfg:
+            sample_rate = 44100
+
+        config = _Cfg()
+
+        def generate(self, **_kwargs):
+            raise AssertionError("standard generate() should not be called in blockwise mode")
+
+        def generate_blockwise(self, **kwargs):
+            seen["block_sizes"] = kwargs["block_sizes"]
+            seen["cfg_scale_speaker"] = float(kwargs["cfg_scale_speaker"])
+            return np.ones((44100,), dtype=np.float32) * 0.1
+
+        def save_audio(self, _audio, output_path: Path):
+            output_path.write_bytes(b"RIFF")
+            return output_path
+
+    monkeypatch.setattr(
+        "echo_tts_mlx.cli.EchoTTS.from_pretrained",
+        lambda _weights, *, dtype="float16", quantize="none": _FakePipeline(),
+    )
+
+    rc = main(
+        [
+            "generate",
+            "--text",
+            "hello",
+            "--output",
+            str(tmp_path / "tmp.wav"),
+            "--blockwise",
+            "128,128,64",
+            "--steps",
+            "1",
+        ]
+    )
+    _ = capsys.readouterr()
+    assert rc == 0
+    assert seen["block_sizes"] == [128, 128, 64]
+    assert seen["cfg_scale_speaker"] == pytest.approx(5.0)
 
 
 @pytest.mark.skipif(not HAS_CONVERTED, reason="converted weights not present")

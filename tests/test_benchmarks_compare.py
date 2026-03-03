@@ -32,3 +32,40 @@ def test_compare_prints_tier3_table(tmp_path: Path, capsys) -> None:
     assert "Cross-Implementation (Tier 3):" in captured.out
     assert "case_a" in captured.out
     assert "case_b" in captured.out
+
+
+def test_compare_prints_blockwise_vs_standard_section(tmp_path: Path, capsys) -> None:
+    baseline = {
+        "tier2": {
+            "bench_blockwise_vs_standard": {
+                "320_frames": {
+                    "configs": {
+                        "2_blocks": {"overhead_ratio": 1.90, "ttfb_speedup": 1.20},
+                    }
+                }
+            }
+        }
+    }
+    current = {
+        "tier2": {
+            "bench_blockwise_vs_standard": {
+                "320_frames": {
+                    "configs": {
+                        "2_blocks": {"overhead_ratio": 2.20, "ttfb_speedup": 1.35},
+                    }
+                }
+            }
+        }
+    }
+
+    baseline_path = tmp_path / "baseline_blockwise.json"
+    current_path = tmp_path / "current_blockwise.json"
+    baseline_path.write_text(json.dumps(baseline))
+    current_path.write_text(json.dumps(current))
+
+    rc = main([str(baseline_path), str(current_path)])
+    captured = capsys.readouterr()
+
+    assert rc == 0
+    assert "Blockwise vs Standard (Tier 2):" in captured.out
+    assert "320_frames/2_blocks" in captured.out

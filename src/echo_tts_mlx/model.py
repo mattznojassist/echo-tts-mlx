@@ -32,6 +32,7 @@ _QUANTIZE_SKIP = {
     "out_norm",
     "text_norm",
     "speaker_norm",
+    "latent_norm",
     "text_embedding",
     "k_norm",
     "q_norm",
@@ -236,7 +237,7 @@ def _timestep_embedding(t: Any, dim: int, mx: Any, dtype: Any, theta: float = 10
     return emb
 
 
-def _apply_rotary(x: Any, mx: Any) -> Any:
+def _apply_rotary(x: Any, mx: Any, offset: int = 0) -> Any:
     # x: (B, H, T, D)
     return mx.fast.rope(
         x,
@@ -244,17 +245,50 @@ def _apply_rotary(x: Any, mx: Any) -> Any:
         traditional=True,
         base=10000.0,
         scale=1.0,
-        offset=0,
+        offset=int(offset),
     )
 
 
-def _apply_half_rotary(x: Any, mx: Any) -> Any:
+def _apply_half_rotary(x: Any, mx: Any, offset: int = 0) -> Any:
     # x: (B, H, T, D), rotate only first half of heads.
     h = int(x.shape[1])
     h_half = h // 2
     if h_half == 0:
         return x
-    x_rot = _apply_rotary(x[:, :h_half, :, :], mx)
+    x_rot = _apply_rotary(x[:, :h_half, :, :], mx, offset=offset)
+    return mx.concatenate([x_rot, x[:, h_half:, :, :]], axis=1)
+
+
+def _apply_rotary_at_positions(x: Any, positions: Any, mx: Any, theta: float = 10000.0) -> Any:
+    # x: (B, H, T, D), positions: (T,)
+    d = int(x.shape[-1])
+    half_d = d // 2
+    if half_d == 0:
+        return x
+
+    freqs = 1.0 / (theta ** (mx.arange(0, half_d, dtype=mx.float32) / float(half_d)))
+    angles = mx.reshape(positions.astype(mx.float32), (-1, 1)) * mx.reshape(freqs, (1, -1))
+    cos_vals = mx.reshape(mx.cos(angles), (1, 1, int(angles.shape[0]), half_d))
+    sin_vals = mx.reshape(mx.sin(angles), (1, 1, int(angles.shape[0]), half_d))
+
+    x1 = x[..., :half_d]
+    x2 = x[..., half_d : half_d * 2]
+    rot = mx.concatenate(
+        [x1 * cos_vals - x2 * sin_vals, x1 * sin_vals + x2 * cos_vals],
+        axis=-1,
+    )
+    if d == half_d * 2:
+        return rot
+    return mx.concatenate([rot, x[..., half_d * 2 :]], axis=-1)
+
+
+def _apply_half_rotary_at_positions(x: Any, positions: Any, mx: Any) -> Any:
+    # x: (B, H, T, D), rotate only first half of heads.
+    h = int(x.shape[1])
+    h_half = h // 2
+    if h_half == 0:
+        return x
+    x_rot = _apply_rotary_at_positions(x[:, :h_half, :, :], positions, mx)
     return mx.concatenate([x_rot, x[:, h_half:, :, :]], axis=1)
 
 
@@ -303,6 +337,7 @@ class MlxEchoDiT:
         self._quantized_modules: dict[str, int] = {}
         self._quantized_module_params: dict[str, dict[str, int | str]] = {}
         self._all_checkpoint_keys: list[str] = []
+        self._has_blockwise_modules = False
 
         self.tree = self._build_module_tree()
 
@@ -310,6 +345,10 @@ class MlxEchoDiT:
         self.text_head_dim = self.config.text_model_size // self.config.text_num_heads
         self.speaker_head_dim = self.config.speaker_model_size // self.config.speaker_num_heads
         self._compiled_swiglu = mx.compile(lambda x, w1, w2, w3: _swiglu(x, w1, w2, w3, mx)) if hasattr(mx, "compile") else None
+
+    @property
+    def has_blockwise_modules(self) -> bool:
+        return bool(self._has_blockwise_modules)
 
     @classmethod
     def from_pretrained(
@@ -432,6 +471,8 @@ class MlxEchoDiT:
             blk.attention.gate = nn.Linear(cfg.model_size, cfg.model_size, bias=False)
             blk.attention.wk_text = nn.Linear(cfg.text_model_size, cfg.model_size, bias=False)
             blk.attention.wv_text = nn.Linear(cfg.text_model_size, cfg.model_size, bias=False)
+            blk.attention.wk_latent = nn.Linear(cfg.speaker_model_size, cfg.model_size, bias=False)
+            blk.attention.wv_latent = nn.Linear(cfg.speaker_model_size, cfg.model_size, bias=False)
             blk.attention.wk_speaker = nn.Linear(cfg.speaker_model_size, cfg.model_size, bias=False)
             blk.attention.wv_speaker = nn.Linear(cfg.speaker_model_size, cfg.model_size, bias=False)
             blk.attention.q_norm = WeightNode((cfg.num_heads, cfg.model_size // cfg.num_heads))
@@ -503,22 +544,58 @@ class MlxEchoDiT:
             root.speaker_encoder.blocks.append(blk)
         root.speaker_norm = WeightNode((cfg.speaker_model_size,))
 
+        root.latent_encoder = Node()
+        root.latent_encoder.in_proj = nn.Linear(cfg.speaker_patch_size * cfg.latent_size, cfg.speaker_model_size, bias=True)
+        root.latent_encoder.blocks = []
+        for _ in range(cfg.speaker_num_layers):
+            blk = Node()
+            blk.attention = Node()
+            blk.attention.wq = nn.Linear(cfg.speaker_model_size, cfg.speaker_model_size, bias=False)
+            blk.attention.wk = nn.Linear(cfg.speaker_model_size, cfg.speaker_model_size, bias=False)
+            blk.attention.wv = nn.Linear(cfg.speaker_model_size, cfg.speaker_model_size, bias=False)
+            blk.attention.wo = nn.Linear(cfg.speaker_model_size, cfg.speaker_model_size, bias=False)
+            blk.attention.gate = nn.Linear(cfg.speaker_model_size, cfg.speaker_model_size, bias=False)
+            blk.attention.q_norm = WeightNode((cfg.speaker_num_heads, cfg.speaker_model_size // cfg.speaker_num_heads))
+            blk.attention.k_norm = WeightNode((cfg.speaker_num_heads, cfg.speaker_model_size // cfg.speaker_num_heads))
+            blk.attention_norm = WeightNode((cfg.speaker_model_size,))
+            blk.mlp_norm = WeightNode((cfg.speaker_model_size,))
+            blk.mlp = Node()
+            blk.mlp.w1 = nn.Linear(cfg.speaker_model_size, cfg.speaker_intermediate_size, bias=False)
+            blk.mlp.w2 = nn.Linear(cfg.speaker_intermediate_size, cfg.speaker_model_size, bias=False)
+            blk.mlp.w3 = nn.Linear(cfg.speaker_model_size, cfg.speaker_intermediate_size, bias=False)
+            root.latent_encoder.blocks.append(blk)
+        root.latent_norm = WeightNode((cfg.speaker_model_size,))
+
         return root
 
     def _load_state_dict(self, state: dict[str, np.ndarray]) -> None:
         mx = self.mx
         self._all_checkpoint_keys = sorted(state.keys())
+        self._has_blockwise_modules = self._detect_blockwise_modules(self._all_checkpoint_keys)
         for key, value in state.items():
             module_path, field = key.rsplit(".", 1)
             obj = self._resolve_path(module_path)
             setattr(obj, field, mx.array(value))
 
     def _load_tree_weights(self, weights_path: Path) -> None:
+        with safe_open(str(weights_path), framework="np") as f:
+            self._all_checkpoint_keys = sorted(f.keys())
+        self._has_blockwise_modules = self._detect_blockwise_modules(self._all_checkpoint_keys)
         if hasattr(self.tree, "load_weights"):
             self.tree.load_weights(str(weights_path))
             return
         state = _load_dit_state(weights_path, dtype_name="float16")
         self._load_state_dict(state)
+
+    def _detect_blockwise_modules(self, keys: list[str]) -> bool:
+        required = (
+            "latent_encoder.in_proj.weight",
+            "latent_norm.weight",
+            "blocks.0.attention.wk_latent.weight",
+            "blocks.0.attention.wv_latent.weight",
+        )
+        key_set = set(keys)
+        return all(k in key_set for k in required)
 
     def save_weights(self, path: str | Path) -> Path:
         out = Path(path)
@@ -581,18 +658,32 @@ class MlxEchoDiT:
         *,
         batch: int,
         t_query: int,
+        t_latent: int,
         t_text: int,
         t_speaker: int,
+        latent_mask: Any | None,
         text_mask: Any | None,
         speaker_mask: Any | None,
         dtype: Any,
     ) -> Any | None:
         mx = self.mx
 
-        if text_mask is None and speaker_mask is None:
+        if latent_mask is None and text_mask is None and speaker_mask is None:
             return None
 
         parts: list[Any] = [mx.zeros((batch, 1, t_query, t_query), dtype=dtype)]
+
+        if t_latent > 0:
+            if latent_mask is None:
+                parts.append(mx.zeros((batch, 1, t_query, t_latent), dtype=dtype))
+            else:
+                if int(latent_mask.shape[1]) != t_latent:
+                    raise ValueError(
+                        f"latent_mask shape mismatch: expected (_, {t_latent}), got {tuple(latent_mask.shape)}"
+                    )
+                inv_latent = (1.0 - latent_mask.astype(dtype)) * NEG_INF
+                latent_additive = mx.reshape(inv_latent, (batch, 1, 1, t_latent))
+                parts.append(mx.broadcast_to(latent_additive, (batch, 1, t_query, t_latent)))
 
         if t_text > 0:
             if text_mask is None:
@@ -659,7 +750,9 @@ class MlxEchoDiT:
 
             def pred_encoder(path: str, module: Any) -> bool:
                 keep = self._quantize_predicate(path, module) and (
-                    path.startswith("text_encoder.") or path.startswith("speaker_encoder.")
+                    path.startswith("text_encoder.")
+                    or path.startswith("speaker_encoder.")
+                    or path.startswith("latent_encoder.")
                 )
                 if keep:
                     selected[path] = 8
@@ -691,6 +784,7 @@ class MlxEchoDiT:
                     path in SENSITIVE_MODULES
                     or path.startswith("text_encoder.")
                     or path.startswith("speaker_encoder.")
+                    or path.startswith("latent_encoder.")
                 ):
                     spec = {"bits": 8, "group_size": 64, "mode": "affine"}
                 else:
@@ -793,8 +887,11 @@ class MlxEchoDiT:
         x: Any,
         *,
         layer_idx: int,
+        start_pos: int,
+        kv_latent: list[tuple[Any, Any]] | None,
         kv_text: list[tuple[Any, Any]] | None,
         kv_speaker: list[tuple[Any, Any]] | None,
+        latent_mask: Any | None,
         text_mask: Any | None,
         speaker_mask: Any | None,
         joint_mask: Any | None = None,
@@ -814,11 +911,16 @@ class MlxEchoDiT:
         q = _rms_norm_head(q, self.t(f"{prefix}.q_norm.weight"), mx, self.config.norm_eps)
         k = _rms_norm_head(k, self.t(f"{prefix}.k_norm.weight"), mx, self.config.norm_eps)
 
-        q = _apply_half_rotary(q, mx)
-        k = _apply_half_rotary(k, mx)
+        q = _apply_half_rotary(q, mx, offset=start_pos)
+        k = _apply_half_rotary(k, mx, offset=start_pos)
 
         keys = [k]
         values = [v]
+
+        if kv_latent is not None:
+            k_latent, v_latent = kv_latent[layer_idx]
+            keys.append(k_latent)
+            values.append(v_latent)
 
         if kv_text is not None:
             k_text, v_text = kv_text[layer_idx]
@@ -834,13 +936,16 @@ class MlxEchoDiT:
         v_full = mx.concatenate(values, axis=2)
 
         if joint_mask is None:
+            t_latent = int(kv_latent[layer_idx][0].shape[2]) if kv_latent is not None else 0
             t_text = int(kv_text[layer_idx][0].shape[2]) if kv_text is not None else 0
             t_speaker = int(kv_speaker[layer_idx][0].shape[2]) if kv_speaker is not None else 0
             joint_mask = self._build_joint_attention_mask(
                 batch=int(x.shape[0]),
                 t_query=int(t),
+                t_latent=t_latent,
                 t_text=t_text,
                 t_speaker=t_speaker,
+                latent_mask=latent_mask,
                 text_mask=text_mask,
                 speaker_mask=speaker_mask,
                 dtype=q.dtype,
@@ -1026,6 +1131,31 @@ class MlxEchoDiT:
         x = x * mx.reshape(mask.astype(x.dtype), (mask.shape[0], mask.shape[1], 1))
         return x, mask
 
+    def _encode_latent(self, prefix_latents: Any) -> tuple[Any, Any]:
+        mx = self.mx
+        x, mask = self._patch_speaker_latents(prefix_latents, None)
+
+        x = self._apply_linear_path(x.astype(mx.float32), "latent_encoder.in_proj", bias=True)
+        x = x / 6.0
+        x = x * mx.reshape(mask.astype(x.dtype), (mask.shape[0], mask.shape[1], 1))
+
+        for i in range(self.config.speaker_num_layers):
+            p = f"latent_encoder.blocks.{i}"
+            x = self._encoder_block(
+                x,
+                prefix=p,
+                num_heads=self.config.speaker_num_heads,
+                causal=True,
+                mask=mask,
+                mlp_w1_key=f"{p}.mlp.w1.weight",
+                mlp_w2_key=f"{p}.mlp.w2.weight",
+                mlp_w3_key=f"{p}.mlp.w3.weight",
+            )
+
+        x = _rms_norm(x, self.t("latent_norm.weight"), mx, self.config.norm_eps)
+        x = x * mx.reshape(mask.astype(x.dtype), (mask.shape[0], mask.shape[1], 1))
+        return x, mask
+
     def _project_kv(self, hidden: Any, *, k_weight: str, v_weight: str, k_norm_weight: Any) -> tuple[Any, Any]:
         mx = self.mx
         k = self._apply_linear_path(hidden, k_weight)
@@ -1065,6 +1195,30 @@ class MlxEchoDiT:
             kv.append((k, v))
         return kv, mask
 
+    def get_kv_cache_latent(self, prefix_latent: Any) -> list[tuple[Any, Any]]:
+        if not self.has_blockwise_modules:
+            raise RuntimeError(
+                "Blockwise generation requires weights converted with --include-blockwise."
+            )
+
+        mx = self.mx
+        hidden, _ = self._encode_latent(prefix_latent)
+        seq_len = int(hidden.shape[1])
+        positions = mx.arange(seq_len, dtype=mx.int32) * int(self.config.speaker_patch_size)
+
+        kv: list[tuple[Any, Any]] = []
+        for i in range(self.config.num_layers):
+            k = self._apply_linear_path(hidden, f"blocks.{i}.attention.wk_latent")
+            v = self._apply_linear_path(hidden, f"blocks.{i}.attention.wv_latent")
+            k = _reshape_heads(k, self.config.num_heads, mx)
+            v = _reshape_heads(v, self.config.num_heads, mx)
+            k = _rms_norm_head(k, self.t(f"blocks.{i}.attention.k_norm.weight"), mx, self.config.norm_eps)
+            k = _apply_half_rotary_at_positions(k, positions, mx)
+            k = k.astype(mx.float32)
+            v = v.astype(mx.float32)
+            kv.append((k, v))
+        return kv
+
     def _cond_vectors(self, timesteps: Any, batch: int) -> tuple[Any, Any, Any]:
         mx = self.mx
         timesteps = _to_mx_array(timesteps, mx)
@@ -1085,10 +1239,12 @@ class MlxEchoDiT:
         latents: Any,
         timesteps: Any,
         *,
-        kv_text: list[tuple[Any, Any]] | None,
-        kv_speaker: list[tuple[Any, Any]] | None,
-        text_mask: Any | None,
-        speaker_mask: Any | None,
+        kv_text: list[tuple[Any, Any]] | None = None,
+        kv_speaker: list[tuple[Any, Any]] | None = None,
+        text_mask: Any | None = None,
+        speaker_mask: Any | None = None,
+        start_pos: int = 0,
+        kv_latent: list[tuple[Any, Any]] | None = None,
     ) -> Any:
         mx = self.mx
         latents = _to_mx_array(latents, mx)
@@ -1104,13 +1260,21 @@ class MlxEchoDiT:
         shift, scale, gate = self._cond_vectors(timesteps, b)
         # Keep conditioning in float32 too
         shift, scale, gate = shift.astype(mx.float32), scale.astype(mx.float32), gate.astype(mx.float32)
+        t_latent = int(kv_latent[0][0].shape[2]) if kv_latent is not None else 0
         t_text = int(kv_text[0][0].shape[2]) if kv_text is not None else 0
         t_speaker = int(kv_speaker[0][0].shape[2]) if kv_speaker is not None else 0
+        latent_mask = None
+        if t_latent > 0:
+            latent_positions = mx.arange(t_latent, dtype=mx.int32) * int(self.config.speaker_patch_size)
+            latent_visible = latent_positions < int(start_pos)
+            latent_mask = mx.broadcast_to(mx.reshape(latent_visible, (1, t_latent)), (b, t_latent))
         joint_mask = self._build_joint_attention_mask(
             batch=b,
             t_query=t,
+            t_latent=t_latent,
             t_text=t_text,
             t_speaker=t_speaker,
+            latent_mask=latent_mask,
             text_mask=text_mask,
             speaker_mask=speaker_mask,
             dtype=x.dtype,
@@ -1127,8 +1291,11 @@ class MlxEchoDiT:
             h = self._joint_attention(
                 h,
                 layer_idx=i,
+                start_pos=start_pos,
+                kv_latent=kv_latent,
                 kv_text=kv_text,
                 kv_speaker=kv_speaker,
+                latent_mask=latent_mask,
                 text_mask=text_mask,
                 speaker_mask=speaker_mask,
                 joint_mask=joint_mask,

@@ -10,6 +10,7 @@
 - Quantization modes: `8bit`, `mxfp4`, `mixed` (34% less memory, 1.2-1.4× faster)
 - Quality presets: `draft`, `fast`, `balanced`, `quality`, `ultra`
 - Tail trimming: `latent`, `energy`, `f0`
+- Blockwise generation: streaming, audio continuations, `--blockwise 128,128,64`
 - CLI: `echo-tts-mlx generate`, `convert`, `info`
 - Python API: `EchoTTS.from_pretrained()` / `.generate()` / `.save_audio()`
 

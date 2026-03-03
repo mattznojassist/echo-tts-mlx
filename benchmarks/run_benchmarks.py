@@ -31,6 +31,7 @@ TIER2_DIFFUSION_TIMING_NOTE = (
     "Tier 2 diffusion timings use a direct model+sampler benchmark path "
     "(_diffusion_only) instead of end-to-end pipeline.generate()."
 )
+SKIP_NO_BLOCKWISE = {"skipped": "no blockwise weights"}
 
 
 def summarize_seconds(samples_s: Sequence[float]) -> dict[str, float]:
@@ -231,6 +232,7 @@ class BenchmarkRuntime:
     weights_dir: Path
     dtype: str
     quantize: str = "none"
+    blockwise_capable: bool = False
 
 
 @dataclass
@@ -324,6 +326,7 @@ def _load_runtime(*, weights_dir: Path, dtype: str, quantize: str = "none") -> B
         weights_dir=weights_dir,
         dtype=dtype,
         quantize=quantize,
+        blockwise_capable=bool(getattr(pipeline.model, "has_blockwise_modules", False)),
     )
 
 
@@ -435,6 +438,7 @@ def _benchmark_tier1(runtime: BenchmarkRuntime, *, warmup: int, runs: int, name_
     latents_cfg = _make_latents((3, 200, int(config.latent_size)), seed=11)
     timestep_single = np.array([0.5], dtype=np.float32)
     timestep_cfg = np.array([0.5, 0.5, 0.5], dtype=np.float32)
+    timestep_cfg_blockwise = np.array([0.5, 0.5, 0.5], dtype=np.float32)
 
     kv_text_full = _repeat_kv(pipeline, kv_text_cond, repeats=3)
     kv_speaker_full = _repeat_kv(pipeline, kv_speaker_cond, repeats=3)
@@ -445,6 +449,17 @@ def _benchmark_tier1(runtime: BenchmarkRuntime, *, warmup: int, runs: int, name_
     z_input = _make_latents((1, 200, int(config.latent_size)), seed=13)
     audio_10s = make_synthetic_reference_audio(sample_rate=int(config.sample_rate), duration_s=10.0).reshape(1, 1, -1)
     z_q_decode = _make_latents((1, int(config.pca_latent_dim), 200), seed=14)
+
+    prefix_latent: np.ndarray | None = None
+    latents_cfg_blockwise: np.ndarray | None = None
+    kv_latent_cond: list[tuple[Any, Any]] | None = None
+    kv_latent_full: list[tuple[Any, Any]] | None = None
+    if runtime.blockwise_capable:
+        prefix_latent = _make_latents((1, 128, int(config.latent_size)), seed=20)
+        latents_cfg_blockwise = _make_latents((3, 128, int(config.latent_size)), seed=21)
+        kv_latent_cond = model.get_kv_cache_latent(prefix_latent)
+        kv_latent_full = _repeat_kv(pipeline, kv_latent_cond, repeats=3)
+        runtime.sync.sync((kv_latent_cond, kv_latent_full))
 
     def _bench_model_load() -> Any:
         from echo_tts_mlx.pipeline import EchoTTS
@@ -486,6 +501,16 @@ def _benchmark_tier1(runtime: BenchmarkRuntime, *, warmup: int, runs: int, name_
             )
         return out
 
+    def _bench_latent_encode() -> Any:
+        if prefix_latent is None:
+            raise RuntimeError("bench_latent_encode requires blockwise-capable weights")
+        return model._encode_latent(prefix_latent)
+
+    def _bench_kv_cache_latent() -> Any:
+        if prefix_latent is None:
+            raise RuntimeError("bench_kv_cache_latent requires blockwise-capable weights")
+        return model.get_kv_cache_latent(prefix_latent)
+
     def _bench_dit_forward_single() -> Any:
         return model.forward(
             latents_single,
@@ -504,6 +529,20 @@ def _benchmark_tier1(runtime: BenchmarkRuntime, *, warmup: int, runs: int, name_
             kv_speaker=kv_speaker_full,
             text_mask=text_mask_batch,
             speaker_mask=speaker_mask_batch,
+        )
+
+    def _bench_dit_forward_cfg_blockwise() -> Any:
+        if latents_cfg_blockwise is None or kv_latent_full is None:
+            raise RuntimeError("bench_dit_forward_cfg_blockwise requires blockwise-capable weights")
+        return model.forward(
+            latents_cfg_blockwise,
+            timestep_cfg_blockwise,
+            kv_text=kv_text_full,
+            kv_speaker=kv_speaker_full,
+            text_mask=text_mask_batch,
+            speaker_mask=speaker_mask_batch,
+            start_pos=128,
+            kv_latent=kv_latent_full,
         )
 
     def _bench_pca_encode() -> Any:
@@ -525,8 +564,11 @@ def _benchmark_tier1(runtime: BenchmarkRuntime, *, warmup: int, runs: int, name_
             ("bench_speaker_encode", _bench_speaker_encode),
             ("bench_kv_cache_text", _bench_kv_cache_text),
             ("bench_kv_cache_speaker", _bench_kv_cache_speaker),
+            ("bench_latent_encode", _bench_latent_encode),
+            ("bench_kv_cache_latent", _bench_kv_cache_latent),
             ("bench_dit_forward_single", _bench_dit_forward_single),
             ("bench_dit_forward_cfg", _bench_dit_forward_cfg),
+            ("bench_dit_forward_cfg_blockwise", _bench_dit_forward_cfg_blockwise),
             ("bench_pca_encode", _bench_pca_encode),
             ("bench_pca_decode", _bench_pca_decode),
             ("bench_dac_encode", _bench_dac_encode),
@@ -534,9 +576,17 @@ def _benchmark_tier1(runtime: BenchmarkRuntime, *, warmup: int, runs: int, name_
         ]
     )
 
+    blockwise_tier1 = {
+        "bench_latent_encode",
+        "bench_kv_cache_latent",
+        "bench_dit_forward_cfg_blockwise",
+    }
     selected = filter_benchmark_names(list(benches.keys()), name_filter)
     out: dict[str, Any] = {}
     for name in selected:
+        if name in blockwise_tier1 and not runtime.blockwise_capable:
+            out[name] = dict(SKIP_NO_BLOCKWISE)
+            continue
         fn = benches[name]
         bench_warmup = 0 if name == "bench_model_load" else warmup
         bench_runs = effective_tier1_runs(name, runs)
@@ -1048,7 +1098,586 @@ def _run_scale_text_length(runtime: BenchmarkRuntime, cfg: Tier2Config) -> dict[
     return {"points": points}
 
 
-def _run_tier2(runtime: BenchmarkRuntime, cfg: Tier2Config, *, name_filter: str) -> dict[str, Any]:
+def _median_list(rows: Sequence[Sequence[float]]) -> list[float]:
+    if not rows:
+        return []
+    max_len = max(len(row) for row in rows)
+    out: list[float] = []
+    for i in range(max_len):
+        values = [float(row[i]) for row in rows if i < len(row) and not math.isnan(float(row[i]))]
+        out.append(_median_seconds(values) if values else float("nan"))
+    return out
+
+
+def _make_continuation_audio_for_frames(config: Any, *, frames: int) -> np.ndarray:
+    if frames <= 0:
+        return np.zeros((0,), dtype=np.float32)
+    total_samples = int(frames) * int(config.ae_downsample_factor)
+    duration_s = max(float(total_samples) / float(config.sample_rate), 0.01)
+    audio = make_synthetic_reference_audio(sample_rate=int(config.sample_rate), duration_s=duration_s)
+    if audio.shape[0] >= total_samples:
+        return audio[:total_samples]
+    padded = np.zeros((total_samples,), dtype=np.float32)
+    padded[: audio.shape[0]] = audio
+    return padded
+
+
+def _measure_standard_generate_once(
+    runtime: BenchmarkRuntime,
+    cfg: Tier2Config,
+    *,
+    sequence_length: int,
+    speaker_audio: np.ndarray | None,
+    text: str = "[S1] Blockwise benchmark standard baseline.",
+) -> tuple[dict[str, float], np.ndarray]:
+    t0 = time.perf_counter()
+    audio = runtime.pipeline.generate(
+        text=text,
+        speaker_audio=speaker_audio,
+        sequence_length=int(sequence_length),
+        seed=cfg.seed,
+        num_steps=cfg.num_steps,
+        cfg_scale_text=cfg.cfg_scale_text,
+        cfg_scale_speaker=cfg.cfg_scale_speaker,
+        truncation_factor=cfg.truncation_factor,
+        trim_latents=True,
+    )
+    runtime.sync.sync(audio)
+    wall_time_s = time.perf_counter() - t0
+    audio_np = _flatten_audio(audio)
+    audio_duration_s = float(audio_np.shape[0] / float(runtime.config.sample_rate))
+    return (
+        {
+            "wall_time_s": float(wall_time_s),
+            "ttfb_s": float(wall_time_s),
+            "audio_duration_s": float(audio_duration_s),
+            "realtime_factor": float(audio_duration_s / max(wall_time_s, 1e-12)),
+        },
+        audio_np,
+    )
+
+
+def _run_standard_generate_median(
+    runtime: BenchmarkRuntime,
+    cfg: Tier2Config,
+    *,
+    sequence_length: int,
+    speaker_audio: np.ndarray | None,
+) -> dict[str, Any]:
+    for _ in range(cfg.warmup):
+        _measure_standard_generate_once(runtime, cfg, sequence_length=sequence_length, speaker_audio=speaker_audio)
+
+    rows: list[dict[str, float]] = []
+    for _ in range(cfg.runs):
+        runtime.sync.reset_peak()
+        row, _ = _measure_standard_generate_once(runtime, cfg, sequence_length=sequence_length, speaker_audio=speaker_audio)
+        row.update(runtime.sync.get_memory_metrics())
+        rows.append(row)
+
+    out: dict[str, Any] = {
+        "wall_time_s": _median_seconds([row["wall_time_s"] for row in rows]),
+        "ttfb_s": _median_seconds([row["ttfb_s"] for row in rows]),
+        "audio_duration_s": _median_seconds([row["audio_duration_s"] for row in rows]),
+        "realtime_factor": _median_seconds([row["realtime_factor"] for row in rows]),
+    }
+    for key in ("peak_memory_mb", "active_memory_mb"):
+        values = [float(row[key]) for row in rows if key in row]
+        if values:
+            out[key] = _median_seconds(values)
+    return out
+
+
+def _run_standard_component_breakdown(
+    runtime: BenchmarkRuntime,
+    cfg: Tier2Config,
+    *,
+    sequence_length: int,
+) -> dict[str, float]:
+    cfg_local = Tier2Config(
+        runs=cfg.runs,
+        warmup=cfg.warmup,
+        cooldown_s=cfg.cooldown_s,
+        sequence_length=int(sequence_length),
+        num_steps=cfg.num_steps,
+        seed=cfg.seed,
+        do_quality_checks=False,
+        det_atol=cfg.det_atol,
+        det_rtol=cfg.det_rtol,
+        cfg_scale_text=cfg.cfg_scale_text,
+        cfg_scale_speaker=cfg.cfg_scale_speaker,
+        truncation_factor=cfg.truncation_factor,
+    )
+
+    for _ in range(cfg_local.warmup):
+        _breakdown_once(runtime, cfg_local, use_speaker=True)
+
+    rows: list[dict[str, float]] = []
+    for _ in range(cfg_local.runs):
+        row, _ = _breakdown_once(runtime, cfg_local, use_speaker=True)
+        rows.append(row)
+
+    return {
+        "conditioning_s": _median_seconds([row["text_encode_s"] + row["speaker_encode_s"] for row in rows]),
+        "diffusion_s": _median_seconds([row["diffusion_s"] for row in rows]),
+        "decode_s": _median_seconds([row["decode_s"] for row in rows]),
+        "wall_time_s": _median_seconds([row["wall_time_s"] for row in rows]),
+    }
+
+
+def _measure_blockwise_once(
+    runtime: BenchmarkRuntime,
+    cfg: Tier2Config,
+    *,
+    block_sizes: list[int],
+    speaker_audio: np.ndarray | None,
+    continuation_audio: np.ndarray | None = None,
+    text: str = "[S1] Blockwise benchmark run.",
+) -> tuple[dict[str, Any], np.ndarray]:
+    pipeline = runtime.pipeline
+    model = pipeline.model
+
+    ttfb_diffusion_s = float("nan")
+    ttfb_audio_s = float("nan")
+    block_wall_starts: list[float] = []
+    block_diffusion_starts: list[float] = []
+    block_kv_s: list[float] = []
+    block_diffusion_s: list[float] = []
+    block_wall_s: list[float] = []
+    continuation_encode_s = 0.0
+    last_block_done = float("nan")
+
+    original_get_kv = model.get_kv_cache_latent
+    original_encode_continuation = pipeline.encode_continuation
+
+    def _timed_get_kv(prefix_latent: Any) -> Any:
+        start = time.perf_counter()
+        block_wall_starts.append(start)
+        out = original_get_kv(prefix_latent)
+        runtime.sync.sync(out)
+        block_kv_s.append(time.perf_counter() - start)
+        block_diffusion_starts.append(time.perf_counter())
+        return out
+
+    def _timed_encode_continuation(*args: Any, **kwargs: Any) -> Any:
+        nonlocal continuation_encode_s
+        t0 = time.perf_counter()
+        out = original_encode_continuation(*args, **kwargs)
+        runtime.sync.sync(out)
+        continuation_encode_s += time.perf_counter() - t0
+        return out
+
+    def _on_progress(step: int, _total_steps: int, _t: float, _cfg_active: bool) -> None:
+        nonlocal ttfb_diffusion_s
+        now = time.perf_counter()
+        if step == cfg.num_steps and math.isnan(ttfb_diffusion_s):
+            ttfb_diffusion_s = now - t_origin
+        if step % cfg.num_steps == 0:
+            block_idx = (step // cfg.num_steps) - 1
+            if 0 <= block_idx < len(block_diffusion_starts):
+                block_diffusion_s.append(max(0.0, now - block_diffusion_starts[block_idx]))
+
+    def _on_block_complete(block_idx: int, _total_blocks: int, _block_audio: Any) -> None:
+        nonlocal ttfb_audio_s, last_block_done
+        now = time.perf_counter()
+        if 0 <= block_idx < len(block_wall_starts):
+            block_wall_s.append(max(0.0, now - block_wall_starts[block_idx]))
+        if block_idx == 0 and math.isnan(ttfb_audio_s):
+            ttfb_audio_s = now - t_origin
+        last_block_done = now
+
+    t_origin = time.perf_counter()
+    model.get_kv_cache_latent = _timed_get_kv
+    if continuation_audio is not None:
+        pipeline.encode_continuation = _timed_encode_continuation
+    try:
+        kwargs: dict[str, Any] = {
+            "text": text,
+            "block_sizes": list(block_sizes),
+            "speaker_audio": speaker_audio,
+            "seed": cfg.seed,
+            "num_steps": cfg.num_steps,
+            "cfg_scale_text": cfg.cfg_scale_text,
+            "cfg_scale_speaker": cfg.cfg_scale_speaker,
+            "truncation_factor": cfg.truncation_factor,
+            "trim_latents": True,
+            "progress_callback": _on_progress,
+            "on_block_complete": _on_block_complete,
+        }
+        if continuation_audio is not None:
+            kwargs["continuation_audio"] = continuation_audio
+        audio = pipeline.generate_blockwise(**kwargs)
+        runtime.sync.sync(audio)
+    finally:
+        model.get_kv_cache_latent = original_get_kv
+        pipeline.encode_continuation = original_encode_continuation
+
+    end = time.perf_counter()
+    audio_np = _flatten_audio(audio)
+    audio_duration_s = float(audio_np.shape[0] / float(runtime.config.sample_rate))
+
+    if math.isnan(ttfb_audio_s):
+        ttfb_audio_s = end - t_origin
+    if math.isnan(ttfb_diffusion_s):
+        ttfb_diffusion_s = ttfb_audio_s
+
+    conditioning_s = float(block_wall_starts[0] - t_origin) if block_wall_starts else 0.0
+    decode_s = float(max(0.0, end - last_block_done)) if not math.isnan(last_block_done) else 0.0
+
+    block_wall_out: list[float] = []
+    block_diffusion_out: list[float] = []
+    for idx in range(len(block_sizes)):
+        wall_i = block_wall_s[idx] if idx < len(block_wall_s) else float("nan")
+        diff_i = block_diffusion_s[idx] if idx < len(block_diffusion_s) else float("nan")
+        block_wall_out.append(wall_i)
+        block_diffusion_out.append(diff_i)
+
+    result = {
+        "wall_time_s": float(end - t_origin),
+        "conditioning_s": float(conditioning_s),
+        "ttfb_diffusion_s": float(ttfb_diffusion_s),
+        "ttfb_audio_s": float(ttfb_audio_s),
+        "diffusion_total_s": float(sum(x for x in block_diffusion_out if not math.isnan(x))),
+        "latent_kv_total_s": float(sum(block_kv_s)),
+        "decode_s": float(decode_s),
+        "continuation_encode_s": float(continuation_encode_s),
+        "per_block_s": block_wall_out,
+        "per_block_diffusion_s": block_diffusion_out,
+        "per_block_latent_kv_s": [float(x) for x in block_kv_s],
+        "audio_duration_s": float(audio_duration_s),
+        "realtime_factor": float(audio_duration_s / max(end - t_origin, 1e-12)),
+    }
+    return result, audio_np
+
+
+def _run_blockwise_config(
+    runtime: BenchmarkRuntime,
+    cfg: Tier2Config,
+    *,
+    block_sizes: list[int],
+    speaker_audio: np.ndarray | None,
+    continuation_audio: np.ndarray | None = None,
+) -> dict[str, Any]:
+    for _ in range(cfg.warmup):
+        _measure_blockwise_once(
+            runtime,
+            cfg,
+            block_sizes=block_sizes,
+            speaker_audio=speaker_audio,
+            continuation_audio=continuation_audio,
+        )
+
+    rows: list[dict[str, Any]] = []
+    audios: list[np.ndarray] = []
+    for _ in range(cfg.runs):
+        runtime.sync.reset_peak()
+        row, audio = _measure_blockwise_once(
+            runtime,
+            cfg,
+            block_sizes=block_sizes,
+            speaker_audio=speaker_audio,
+            continuation_audio=continuation_audio,
+        )
+        row.update(runtime.sync.get_memory_metrics())
+        rows.append(row)
+        audios.append(audio)
+
+    out: dict[str, Any] = {
+        "wall_time_s": _median_seconds([float(row["wall_time_s"]) for row in rows]),
+        "conditioning_s": _median_seconds([float(row["conditioning_s"]) for row in rows]),
+        "ttfb_diffusion_s": _median_seconds([float(row["ttfb_diffusion_s"]) for row in rows]),
+        "ttfb_audio_s": _median_seconds([float(row["ttfb_audio_s"]) for row in rows]),
+        "diffusion_total_s": _median_seconds([float(row["diffusion_total_s"]) for row in rows]),
+        "latent_kv_total_s": _median_seconds([float(row["latent_kv_total_s"]) for row in rows]),
+        "decode_s": _median_seconds([float(row["decode_s"]) for row in rows]),
+        "continuation_encode_s": _median_seconds([float(row["continuation_encode_s"]) for row in rows]),
+        "audio_duration_s": _median_seconds([float(row["audio_duration_s"]) for row in rows]),
+    }
+    out["realtime_factor"] = float(out["audio_duration_s"] / max(out["wall_time_s"], 1e-12))
+    out["per_block_s"] = _median_list([row["per_block_s"] for row in rows])
+    out["per_block_diffusion_s"] = _median_list([row["per_block_diffusion_s"] for row in rows])
+    out["per_block_latent_kv_s"] = _median_list([row["per_block_latent_kv_s"] for row in rows])
+    for key in ("peak_memory_mb", "active_memory_mb"):
+        values = [float(row[key]) for row in rows if key in row]
+        if values:
+            out[key] = _median_seconds(values)
+
+    if cfg.do_quality_checks:
+        quality_ok, checks = _quality_from_runs(
+            audios=audios,
+            sample_rate=int(runtime.config.sample_rate),
+            det_atol=cfg.det_atol,
+            det_rtol=cfg.det_rtol,
+        )
+        out["quality_ok"] = bool(quality_ok)
+        out["status"] = "PASS" if quality_ok else "FAIL"
+        out.update(checks)
+    else:
+        out["quality_ok"] = True
+        out["status"] = "PASS"
+    return out
+
+
+def _run_blockwise_breakdown(runtime: BenchmarkRuntime, cfg: Tier2Config) -> dict[str, Any]:
+    speaker_audio = make_synthetic_reference_audio(sample_rate=int(runtime.config.sample_rate), duration_s=10.0)
+    configs: list[tuple[str, list[int], int]] = [
+        ("bw_single", [320], 320),
+        ("bw_2block", [160, 160], 320),
+        ("bw_3block", [128, 128, 64], 320),
+        ("bw_streaming", [64, 128, 128], 320),
+        ("bw_max_2block", [320, 320], 640),
+    ]
+
+    standard_wall_cache: dict[int, float] = {}
+    out: dict[str, Any] = {}
+    for idx, (config_id, blocks, total_frames) in enumerate(configs):
+        if total_frames not in standard_wall_cache:
+            baseline = _run_standard_generate_median(
+                runtime,
+                cfg,
+                sequence_length=total_frames,
+                speaker_audio=speaker_audio,
+            )
+            standard_wall_cache[total_frames] = float(baseline["wall_time_s"])
+
+        row = _run_blockwise_config(runtime, cfg, block_sizes=blocks, speaker_audio=speaker_audio)
+        row["block_sizes"] = list(blocks)
+        row["overhead_vs_standard"] = float(row["wall_time_s"] / max(standard_wall_cache[total_frames], 1e-12))
+        out[config_id] = row
+        if cfg.cooldown_s > 0 and idx < len(configs) - 1:
+            time.sleep(cfg.cooldown_s)
+
+    return out
+
+
+def _run_blockwise_vs_standard(runtime: BenchmarkRuntime, cfg: Tier2Config) -> dict[str, Any]:
+    speaker_audio = make_synthetic_reference_audio(sample_rate=int(runtime.config.sample_rate), duration_s=10.0)
+    sweeps: list[tuple[int, list[tuple[str, list[int]]]]] = [
+        (
+            320,
+            [
+                ("1_block", [320]),
+                ("2_blocks", [160, 160]),
+                ("3_blocks", [128, 96, 96]),
+                ("4_blocks", [80, 80, 80, 80]),
+            ],
+        ),
+        (
+            640,
+            [
+                ("1_block", [640]),
+                ("2_blocks", [320, 320]),
+                ("3_blocks", [256, 192, 192]),
+                ("4_blocks", [160, 160, 160, 160]),
+            ],
+        ),
+    ]
+
+    out: dict[str, Any] = {}
+    for sweep_idx, (total_frames, configs) in enumerate(sweeps):
+        standard = _run_standard_generate_median(
+            runtime,
+            cfg,
+            sequence_length=total_frames,
+            speaker_audio=speaker_audio,
+        )
+        components = _run_standard_component_breakdown(runtime, cfg, sequence_length=total_frames)
+        standard_wall = float(standard["wall_time_s"])
+
+        result_entry: dict[str, Any] = {
+            "standard_wall_s": standard_wall,
+            "standard_ttfb_s": float(standard["ttfb_s"]),
+            "standard_peak_memory_mb": float(standard.get("peak_memory_mb", float("nan"))),
+            "configs": {},
+        }
+        theoretical = {
+            "conditioning_s": float(components["conditioning_s"]),
+            "decode_s": float(components["decode_s"]),
+            "diffusion_per_block_s": float(components["diffusion_s"]),
+        }
+        warnings_out: list[str] = []
+
+        for config_idx, (label, blocks) in enumerate(configs):
+            bw = _run_blockwise_config(runtime, cfg, block_sizes=blocks, speaker_audio=speaker_audio)
+            wall_s = float(bw["wall_time_s"])
+            overhead_ratio = float(wall_s / max(standard_wall, 1e-12))
+            ttfb_audio_s = float(bw["ttfb_audio_s"])
+            ttfb_speedup = float(standard_wall / max(ttfb_audio_s, 1e-12))
+            num_blocks = len(blocks)
+            expected_wall = (
+                num_blocks * float(components["diffusion_s"])
+                + float(components["conditioning_s"])
+                + float(components["decode_s"])
+            )
+            expected_ratio = float(expected_wall / max(standard_wall, 1e-12))
+            deviation_pct = float((overhead_ratio - expected_ratio) / max(expected_ratio, 1e-12) * 100.0)
+            if abs(deviation_pct) > 20.0:
+                warnings_out.append(
+                    f"{total_frames}_frames/{label}: measured overhead deviates {deviation_pct:+.1f}% from adjusted theoretical ratio"
+                )
+
+            result_entry["configs"][label] = {
+                "block_sizes": list(blocks),
+                "wall_s": wall_s,
+                "overhead_ratio": overhead_ratio,
+                "ttfb_diffusion_s": float(bw["ttfb_diffusion_s"]),
+                "ttfb_audio_s": ttfb_audio_s,
+                "ttfb_speedup": ttfb_speedup,
+                "peak_memory_mb": float(bw.get("peak_memory_mb", float("nan"))),
+            }
+            theoretical[label] = {
+                "expected_ratio": expected_ratio,
+                "actual_ratio": overhead_ratio,
+                "deviation_pct": deviation_pct,
+            }
+            if cfg.cooldown_s > 0 and config_idx < len(configs) - 1:
+                time.sleep(cfg.cooldown_s)
+
+        result_entry["theoretical_check"] = theoretical
+        if warnings_out:
+            result_entry["warnings"] = warnings_out
+        out[f"{total_frames}_frames"] = result_entry
+        if cfg.cooldown_s > 0 and sweep_idx < len(sweeps) - 1:
+            time.sleep(cfg.cooldown_s)
+
+    return out
+
+
+def _run_blockwise_scale_blocks(runtime: BenchmarkRuntime, cfg: Tier2Config) -> dict[str, Any]:
+    speaker_audio = make_synthetic_reference_audio(sample_rate=int(runtime.config.sample_rate), duration_s=10.0)
+    configs = [[320], [160, 160], [108, 108, 104], [80, 80, 80, 80], [64, 64, 64, 64, 64]]
+
+    points: list[dict[str, Any]] = []
+    for idx, blocks in enumerate(configs):
+        row = _run_blockwise_config(runtime, cfg, block_sizes=blocks, speaker_audio=speaker_audio)
+        points.append(
+            {
+                "num_blocks": len(blocks),
+                "block_sizes": list(blocks),
+                "wall_time_s": float(row["wall_time_s"]),
+                "ttfb_audio_s": float(row["ttfb_audio_s"]),
+            }
+        )
+        if cfg.cooldown_s > 0 and idx < len(configs) - 1:
+            time.sleep(cfg.cooldown_s)
+
+    exponent = fit_power_law_exponent(
+        x=[float(point["num_blocks"]) for point in points],
+        y=[float(point["wall_time_s"]) for point in points],
+    )
+    return {"points": points, "wall_scaling_exponent": float(exponent)}
+
+
+def _run_blockwise_scale_first_block(runtime: BenchmarkRuntime, cfg: Tier2Config) -> dict[str, Any]:
+    speaker_audio = make_synthetic_reference_audio(sample_rate=int(runtime.config.sample_rate), duration_s=10.0)
+    first_block_sizes = [32, 64, 128, 160, 256]
+
+    points: list[dict[str, Any]] = []
+    for idx, first_size in enumerate(first_block_sizes):
+        blocks = [int(first_size), int(320 - first_size)]
+        row = _run_blockwise_config(runtime, cfg, block_sizes=blocks, speaker_audio=speaker_audio)
+        points.append(
+            {
+                "first_block_size": int(first_size),
+                "second_block_size": int(320 - first_size),
+                "ttfb_audio_s": float(row["ttfb_audio_s"]),
+                "wall_time_s": float(row["wall_time_s"]),
+            }
+        )
+        if cfg.cooldown_s > 0 and idx < len(first_block_sizes) - 1:
+            time.sleep(cfg.cooldown_s)
+    return {"points": points}
+
+
+def _run_blockwise_continuation(runtime: BenchmarkRuntime, cfg: Tier2Config) -> dict[str, Any]:
+    speaker_audio = make_synthetic_reference_audio(sample_rate=int(runtime.config.sample_rate), duration_s=10.0)
+    configs: list[tuple[str, int, list[int]]] = [
+        ("cont_none", 0, [160, 160]),
+        ("cont_short", 64, [128, 128]),
+        ("cont_medium", 256, [192, 192]),
+    ]
+
+    out: dict[str, Any] = {}
+    for idx, (config_id, continuation_frames, blocks) in enumerate(configs):
+        continuation_audio = (
+            None
+            if continuation_frames <= 0
+            else _make_continuation_audio_for_frames(runtime.config, frames=continuation_frames)
+        )
+        row = _run_blockwise_config(
+            runtime,
+            cfg,
+            block_sizes=blocks,
+            speaker_audio=speaker_audio,
+            continuation_audio=continuation_audio,
+        )
+        row["continuation_frames"] = int(continuation_frames)
+        row["block_sizes"] = list(blocks)
+        out[config_id] = row
+        if cfg.cooldown_s > 0 and idx < len(configs) - 1:
+            time.sleep(cfg.cooldown_s)
+    return out
+
+
+def _resolve_standard_weights_dir(
+    *,
+    blockwise_weights_dir: Path,
+    weights_standard: Path | None,
+) -> tuple[Path | None, str | None]:
+    if weights_standard is not None:
+        candidate = Path(weights_standard)
+        if candidate.exists():
+            return candidate, None
+        return None, f"pruned weights not found at {candidate}"
+
+    derived = blockwise_weights_dir.parent / "converted"
+    if derived.exists():
+        return derived, None
+    return None, f"pruned weights not found at {derived}"
+
+
+def _run_blockwise_standard_regression(
+    runtime: BenchmarkRuntime,
+    cfg: Tier2Config,
+    *,
+    weights_standard: Path | None,
+) -> dict[str, Any]:
+    standard_weights_dir, error = _resolve_standard_weights_dir(
+        blockwise_weights_dir=runtime.weights_dir,
+        weights_standard=weights_standard,
+    )
+    if standard_weights_dir is None:
+        return {"skipped": error or "pruned weights not found"}
+
+    pruned_runtime = _load_runtime(
+        weights_dir=standard_weights_dir,
+        dtype=runtime.dtype,
+        quantize=runtime.quantize,
+    )
+    speaker_audio = make_synthetic_reference_audio(sample_rate=int(runtime.config.sample_rate), duration_s=10.0)
+    pruned = _run_standard_generate_median(pruned_runtime, cfg, sequence_length=320, speaker_audio=speaker_audio)
+    blockwise_std = _run_standard_generate_median(runtime, cfg, sequence_length=320, speaker_audio=speaker_audio)
+
+    pruned_wall = float(pruned["wall_time_s"])
+    blockwise_wall = float(blockwise_std["wall_time_s"])
+    regression_pct = float((blockwise_wall - pruned_wall) / max(pruned_wall, 1e-12) * 100.0)
+    return {
+        "weights_standard": str(standard_weights_dir),
+        "std_pruned": pruned,
+        "std_blockwise_weights": blockwise_std,
+        "std_pruned_wall_s": pruned_wall,
+        "std_blockwise_weights_wall_s": blockwise_wall,
+        "regression_pct": regression_pct,
+        "gate_passed": bool(regression_pct <= 5.0),
+    }
+
+
+def _run_tier2(
+    runtime: BenchmarkRuntime,
+    cfg: Tier2Config,
+    *,
+    name_filter: str,
+    weights_standard: Path | None = None,
+) -> dict[str, Any]:
     benchmarks: OrderedDict[str, Callable[[], dict[str, Any]]] = OrderedDict(
         [
             ("bench_breakdown_unconditional", lambda: _run_breakdown_benchmark(runtime, cfg, use_speaker=False)),
@@ -1058,12 +1687,33 @@ def _run_tier2(runtime: BenchmarkRuntime, cfg: Tier2Config, *, name_filter: str)
             ("bench_scale_seq_length", lambda: _run_scale_seq_length(runtime, cfg)),
             ("bench_scale_speaker_length", lambda: _run_scale_speaker_length(runtime, cfg)),
             ("bench_scale_text_length", lambda: _run_scale_text_length(runtime, cfg)),
+            ("bench_blockwise_breakdown", lambda: _run_blockwise_breakdown(runtime, cfg)),
+            ("bench_blockwise_vs_standard", lambda: _run_blockwise_vs_standard(runtime, cfg)),
+            ("bench_blockwise_scale_blocks", lambda: _run_blockwise_scale_blocks(runtime, cfg)),
+            ("bench_blockwise_scale_first_block", lambda: _run_blockwise_scale_first_block(runtime, cfg)),
+            ("bench_blockwise_continuation", lambda: _run_blockwise_continuation(runtime, cfg)),
+            (
+                "bench_blockwise_standard_regression",
+                lambda: _run_blockwise_standard_regression(runtime, cfg, weights_standard=weights_standard),
+            ),
         ]
     )
+
+    blockwise_benchmarks = {
+        "bench_blockwise_breakdown",
+        "bench_blockwise_vs_standard",
+        "bench_blockwise_scale_blocks",
+        "bench_blockwise_scale_first_block",
+        "bench_blockwise_continuation",
+        "bench_blockwise_standard_regression",
+    }
 
     selected = filter_benchmark_names(list(benchmarks.keys()), name_filter)
     out: dict[str, Any] = {}
     for idx, name in enumerate(selected):
+        if name in blockwise_benchmarks and not runtime.blockwise_capable:
+            out[name] = dict(SKIP_NO_BLOCKWISE)
+            continue
         runtime.sync.reset_peak()
         out[name] = benchmarks[name]()
         if cfg.cooldown_s > 0 and idx < len(selected) - 1:
@@ -1182,8 +1832,60 @@ def _run_tier3(
             self.runtime.sync.sync(audio)
             return _flatten_audio(audio)
 
+        def run_case_blockwise(
+            self,
+            *,
+            text: str,
+            speaker_audio: np.ndarray | None,
+            block_sizes: list[int],
+            num_steps: int,
+            seed: int,
+            cfg_scale_text: float,
+            cfg_scale_speaker: float,
+            truncation_factor: float,
+        ) -> tuple[np.ndarray, dict[str, float]]:
+            if not self.runtime.blockwise_capable:
+                raise NotImplementedError("no blockwise weights")
+
+            t0 = time.perf_counter()
+            ttfb_diffusion_s = float("nan")
+            ttfb_audio_s = float("nan")
+
+            def _on_progress(step: int, _total_steps: int, _t: float, _cfg_active: bool) -> None:
+                nonlocal ttfb_diffusion_s
+                if step == num_steps and math.isnan(ttfb_diffusion_s):
+                    ttfb_diffusion_s = time.perf_counter() - t0
+
+            def _on_block_complete(block_idx: int, _total_blocks: int, _block_audio: Any) -> None:
+                nonlocal ttfb_audio_s
+                if block_idx == 0 and math.isnan(ttfb_audio_s):
+                    ttfb_audio_s = time.perf_counter() - t0
+
+            audio = self.runtime.pipeline.generate_blockwise(
+                text=text,
+                block_sizes=list(block_sizes),
+                speaker_audio=speaker_audio,
+                seed=seed,
+                num_steps=num_steps,
+                cfg_scale_text=cfg_scale_text,
+                cfg_scale_speaker=cfg_scale_speaker,
+                truncation_factor=truncation_factor,
+                trim_latents=True,
+                progress_callback=_on_progress,
+                on_block_complete=_on_block_complete,
+            )
+            self.runtime.sync.sync(audio)
+            if math.isnan(ttfb_audio_s):
+                ttfb_audio_s = time.perf_counter() - t0
+            if math.isnan(ttfb_diffusion_s):
+                ttfb_diffusion_s = float(ttfb_audio_s)
+            return _flatten_audio(audio), {
+                "ttfb_diffusion_s": float(ttfb_diffusion_s),
+                "ttfb_audio_s": float(ttfb_audio_s),
+            }
+
     runner = _MlxTier3Runner(runtime_obj=runtime)
-    return run_cross_impl_suite(
+    out = run_cross_impl_suite(
         runner=runner,
         cache_dir=cache_dir,
         quality_checks=quality_checks,
@@ -1192,6 +1894,9 @@ def _run_tier3(
         timeout_s=timeout_s,
         force_synthetic_reference=force_synthetic_reference,
     )
+    if not runtime.blockwise_capable:
+        out["tier3_blockwise"] = dict(SKIP_NO_BLOCKWISE)
+    return out
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1200,6 +1905,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--filter", default="", help="Case-insensitive benchmark name substring")
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT, help="Output JSON path")
     parser.add_argument("--weights", type=Path, default=Path("weights/converted"), help="Converted weights directory")
+    parser.add_argument(
+        "--weights-standard",
+        type=Path,
+        default=None,
+        help="Optional pruned/standard weights directory for bench_blockwise_standard_regression",
+    )
     parser.add_argument("--dtype", choices=["float16", "float32"], default="float16", help="Inference dtype")
     parser.add_argument("--quantize", choices=["none", "8bit", "4bit", "mxfp4", "mixed"], default="none", help="Quantization mode")
     parser.add_argument("--warmup", type=int, default=DEFAULT_WARMUP, help="Warmup runs for non-cold benchmarks")
@@ -1284,7 +1995,12 @@ def run(argv: Sequence[str] | None = None) -> dict[str, Any]:
             cfg_scale_speaker=args.cfg_speaker,
             truncation_factor=args.truncation_factor,
         )
-        report["tier2"] = _run_tier2(runtime, tier2_cfg, name_filter=args.filter)
+        report["tier2"] = _run_tier2(
+            runtime,
+            tier2_cfg,
+            name_filter=args.filter,
+            weights_standard=args.weights_standard,
+        )
         report["metadata"]["tier2_diffusion_timing_note"] = TIER2_DIFFUSION_TIMING_NOTE
 
     if args.tier in ("all", "3"):
@@ -1298,6 +2014,8 @@ def run(argv: Sequence[str] | None = None) -> dict[str, Any]:
             force_synthetic_reference=bool(args.force_synthetic_reference),
         )
         report["tier3"] = tier3_report["tier3"]
+        if "tier3_blockwise" in tier3_report:
+            report["tier3_blockwise"] = tier3_report["tier3_blockwise"]
         report["metadata"].update(tier3_report["metadata"])
 
     return _normalize_report(report)
