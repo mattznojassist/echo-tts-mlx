@@ -1,6 +1,6 @@
 # Audio Quality Controls
 
-This document covers the Phase 8 audio-quality controls for tail trimming and truncation.
+This document covers the audio-quality controls for tail trimming and truncation.
 
 ## Tail Trimming Modes
 
