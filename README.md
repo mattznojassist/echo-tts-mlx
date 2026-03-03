@@ -1,26 +1,17 @@
 # Echo-TTS MLX
 
-> Multi-speaker text-to-speech with **voice cloning** from reference audio.
-
-An MLX port of [Echo-TTS](https://github.com/jordandare/echo-tts) by [Jordan Darefsky](https://jordandarefsky.com) — a diffusion-based TTS model that generates high-quality 44.1 kHz speech conditioned on text and optional speaker reference clips.
+> MLX port of [Echo-TTS](https://github.com/jordandare/echo-tts) — native Apple Silicon inference with quantization, quality presets, and a CLI. No PyTorch/CUDA required.
 
 **Model:** [jordand/echo-tts-base](https://huggingface.co/jordand/echo-tts-base) | **Demo:** [echo-tts-preview](https://huggingface.co/spaces/jordand/echo-tts-preview) | **Blog:** [Technical Details](https://jordandarefsky.com/blog/2025/echo/)
 
-This MLX port enables native Apple Silicon inference without PyTorch/CUDA dependencies.
+## What This Port Adds
 
-This work was made possible by the TPU Research Cloud (TRC).
-
----
-
-## Responsible Use
-
-Don't use this model to:
-- Impersonate real people without their consent
-- Generate deceptive audio (fraud, misinformation, deepfakes)
-
-You are responsible for complying with local laws regarding biometric data and voice cloning.
-
----
+- Native Apple Silicon inference via [MLX](https://github.com/ml-explore/mlx)
+- Quantization modes: `8bit`, `mxfp4`, `mixed` (34% less memory, 1.2-1.4× faster)
+- Quality presets: `draft`, `fast`, `balanced`, `quality`, `ultra`
+- Tail trimming: `latent`, `energy`, `f0`
+- CLI: `echo-tts-mlx generate`, `convert`, `info`
+- Python API: `EchoTTS.from_pretrained()` / `.generate()` / `.save_audio()`
 
 ## Installation
 
@@ -45,11 +36,9 @@ pip install -r requirements.txt
 ### 1. Convert upstream weights
 
 ```bash
-# Download from HuggingFace
 huggingface-cli download jordand/echo-tts-base --local-dir weights/upstream
 huggingface-cli download jordand/fish-s1-dac-min --local-dir weights/upstream
 
-# Convert to MLX format
 echo-tts-mlx convert \
   --dit weights/upstream/dit_model.safetensors \
   --dac weights/upstream/dac_model.safetensors \
@@ -57,7 +46,7 @@ echo-tts-mlx convert \
   --output weights/converted/
 ```
 
-### 2. Generate speech (unconditioned)
+### 2. Generate speech
 
 ```bash
 echo-tts-mlx generate \
@@ -66,7 +55,7 @@ echo-tts-mlx generate \
   --output out.wav
 ```
 
-### 3. Voice cloning (speaker-conditioned)
+### 3. Voice cloning
 
 ```bash
 echo-tts-mlx generate \
@@ -76,7 +65,7 @@ echo-tts-mlx generate \
   --output cloned.wav
 ```
 
-### 4. Quantized inference (faster, less memory)
+### 4. Quantized inference
 
 ```bash
 echo-tts-mlx generate \
@@ -90,95 +79,24 @@ echo-tts-mlx generate \
 
 ```python
 from echo_tts_mlx import EchoTTS
-import numpy as np
 
-# Load model
 model = EchoTTS.from_pretrained("weights/converted", dtype="float16")
-
-# Optional: load speaker reference
 speaker_audio, sr = model.load_audio("reference.wav")
 
-# Generate
 audio = model.generate(
     text="Hello, this is a test.",
-    speaker_audio=speaker_audio,  # or None for unconditioned
+    speaker_audio=speaker_audio,
     num_steps=32,
     cfg_scale_text=3.0,
     cfg_scale_speaker=8.0,
-    trim_mode="energy",  # latent|energy|f0
+    trim_mode="energy",
     seed=42,
 )
 
-# Save
 model.save_audio(audio, "output.wav")
 ```
 
-## Tips
-
-### Text Length and Speaking Rate
-
-Echo is trained to generate up to **30 seconds** of audio (640 latents) from any text prompt. The model will attempt to fit the text into the generated duration:
-
-- **Long prompts** → faster speaking rate
-- **Short prompts** → shorter output (model adds latent padding)
-
-If you set `sequence_length` < 640, the model generates a prefix. For example, setting `sequence_length=320` with 30s of text will generate the first half of the text (not compress 30s into 15s).
-
-### Reference Audio Length
-
-You can condition on up to **5 minutes** of reference audio, but **10 seconds or shorter** works well. The model uses patches, so longer clips don't necessarily improve quality.
-
-### Force Speaker (Out-of-Distribution Text)
-
-Sometimes out-of-distribution text for a given reference speaker causes the model to generate a different speaker. Enable **speaker KV scaling** to force the correct speaker:
-
-```bash
-echo-tts-mlx generate \
-  --text "Unusual text here" \
-  --speaker ref.wav \
-  --force-speaker \
-  --speaker-scale 1.5  # default when enabled
-```
-
-Or via API:
-```python
-audio = model.generate(
-    text="...",
-    speaker_audio=speaker_audio,
-    speaker_kv_scale=1.5,  # baseline=1.0, higher=more forced
-)
-```
-
-**Warning:** High values (>2.0) may introduce artifacts. Start with 1.5 and lower if needed (1.3, 1.1).
-
-### Text Format
-
-Text uses [WhisperD](https://huggingface.co/jordand/whisper-d-v1a) formatting:
-- `[S1]` prefix added automatically if missing
-- Commas → pauses
-- Exclamation points → expressiveness (but may reduce quality)
-- Colons, semicolons, emdashes → normalized to commas
-
-Example: `"[S1] Hello, world! This is exciting."`
-
-### Blockwise Generation
-
-Blockwise/streaming generation (from upstream `inference_blockwise.py`) is **not implemented** in this MLX port. The model generates the full sequence in one pass.
-
-### Quantization (MLX Specific)
-
-Unlike the upstream PyTorch implementation which uses bfloat16 for low VRAM, this MLX port uses **quantization** to reduce memory:
-
-- **8-bit** (~4 GB, 1.2-1.4× faster, minimal quality loss) — **recommended**
-- **mxfp4** / **mixed** (experimental) — further memory reduction
-
-See the Quantization section below for details.
-
----
-
-## Advanced Usage
-
-### Quality Presets
+## Quality Presets
 
 | Preset | Steps | Speed | Use Case |
 |---|---|---|---|
@@ -187,11 +105,7 @@ See the Quantization section below for details.
 | **quality** | 32 | Slower | Good quality |
 | **ultra** | 40 | Slowest | Maximum quality |
 
-Override steps manually with `--steps N`.
-
-### Quantization Modes
-
-Reduce memory usage and increase speed:
+## Quantization Modes
 
 | Mode | Memory | Speed | Quality |
 |---|---|---|---|
@@ -199,12 +113,6 @@ Reduce memory usage and increase speed:
 | **8-bit** | ~4.0 GB | 1.2-1.4× faster | MCD 2.9-6.5 dB |
 | **mxfp4** | ~3.5 GB | 1.4-1.5× faster | Experimental |
 | **mixed** | ~3.8 GB | 1.3-1.4× faster | Experimental |
-
-Use `--quantize 8bit` for the best quality/speed/memory balance.
-
-See [docs/QUANTIZATION.md](docs/QUANTIZATION.md) for detailed benchmarks.
-
----
 
 ## Documentation
 
@@ -241,13 +149,156 @@ This MLX port was developed using an AI-assisted workflow:
 - **Implementation:** GPT-5.3-Codex
 - **Orchestration:** [@mznoj](https://github.com/mznoj) & [@mattznojassist](https://github.com/mattznojassist) ([OpenClaw](https://openclaw.ai))
 
+---
+
+# Original Echo-TTS README
+
+> The following is the original README from [jordandare/echo-tts](https://github.com/jordandare/echo-tts), included for reference.
+
+---
+
+# Echo-TTS
+
+A multi-speaker text-to-speech model with speaker reference conditioning. See the [blog post](https://jordandarefsky.com/blog/2025/echo/) for technical details.
+
+**Model:** [jordand/echo-tts-base](https://huggingface.co/jordand/echo-tts-base) | **Demo:** [echo-tts-preview](https://huggingface.co/spaces/jordand/echo-tts-preview)
+
+This work was made possible by the TPU Research Cloud (TRC).
+
+## Responsible Use
+
+Don't use this model to:
+- Impersonate real people without their consent
+- Generate deceptive audio (e.g., fraud, misinformation, deepfakes)
+
+You are responsible for complying with local laws regarding biometric data and voice cloning.
+
+## Installation
+
+```bash
+pip install -r requirements.txt
+```
+
+Requires Python 3.10+ and a CUDA-capable GPU with at least 8GB VRAM.
+
+## Quick Start
+
+### Gradio UI
+
+```bash
+python gradio_app.py
+```
+
+### Python API
+
+```python
+from inference import (
+    load_model_from_hf,
+    load_fish_ae_from_hf,
+    load_pca_state_from_hf,
+    load_audio,
+    sample_pipeline,
+    sample_euler_cfg_independent_guidances,
+)
+from functools import partial
+import torchaudio
+
+# Load models (downloads from HuggingFace on first run)
+model = load_model_from_hf(delete_blockwise_modules=True)
+fish_ae = load_fish_ae_from_hf()
+pca_state = load_pca_state_from_hf()
+
+# Load speaker reference (or set to None for no reference)
+speaker_audio = load_audio("speaker.wav").cuda()
+
+# Configure sampler
+sample_fn = partial(
+    sample_euler_cfg_independent_guidances,
+    num_steps=40,
+    cfg_scale_text=3.0,
+    cfg_scale_speaker=8.0,
+    cfg_min_t=0.5,
+    cfg_max_t=1.0,
+    truncation_factor=None,
+    rescale_k=None,
+    rescale_sigma=None,
+    speaker_kv_scale=None,
+    speaker_kv_max_layers=None,
+    speaker_kv_min_t=None,
+    sequence_length=640, # (~30 seconds)
+)
+
+# Generate
+text = "[S1] Hello, this is a test of the Echo TTS model."
+audio_out, _ = sample_pipeline(
+    model=model,
+    fish_ae=fish_ae,
+    pca_state=pca_state,
+    sample_fn=sample_fn,
+    text_prompt=text,
+    speaker_audio=speaker_audio,
+    rng_seed=0,
+)
+
+torchaudio.save("output.wav", audio_out[0].cpu(), 44100)
+```
+
+See also:
+- `inference.py` -- lower-level usage example at the bottom of the file
+- `inference_blockwise.py` -- examples of blockwise/continuation generation
+
+## Low VRAM (8GB)
+
+In `gradio_app.py`, adjust:
+
+```python
+FISH_AE_DTYPE = torch.bfloat16  # instead of float32
+DEFAULT_SAMPLE_LATENT_LENGTH = 576  # (< 640 depending on what fits) instead of 640
+```
+
+## Tips
+
+### Generation Length
+
+Echo is trained to generate up to 30 seconds of audio (640 latents) given text and reference audio. Since the supplied text always corresponded to ≤30 seconds of audio during training, the model will attempt to fit any text prompt at inference into the 30 seconds of generated audio (and thus, e.g., long text prompts may result in faster speaking rates). On the other hand, shorter text prompts will work and will produce shorter outputs (as the model generates latent padding automatically).
+
+If "Sample Latent Length" (in Custom Shapes in gradio)/sequence_length is set to less than 640, the model will attempt to generate the prefix corresponding to that length. I.e., if you set this to 320, and supply ~30 seconds worth of text, the model will likely generate the first half of the text (rather than try to fit the entirety of the text into the first 15 seconds).
+
+### Reference Audio
+
+You can condition on up to 5 minutes of reference audio, but shorter clips (e.g., 10 seconds or shorter) work well too.
+
+### Force Speaker (KV Scaling)
+
+Sometimes out-of-distribution text for a given reference speaker will cause the model to generate a different speaker entirely. Enabling "Force Speaker" (which scales speaker KV for a portion of timesteps, default scale 1.5) generally fixes this. However, high values may introduce artifacts or "overconditioning." Aim for the lowest scale that produces the correct speaker: 1.0 is baseline, 1.5 is the default when enabled and will usually force the speaker, but lower values (e.g., 1.3, 1.1) may suffice.
+
+### Text Prompt Format
+
+Text prompts use the format from [WhisperD](https://huggingface.co/jordand/whisper-d-v1a). Colons, semicolons, and emdashes are normalized to commas (see inference.py tokenizer_encode) by default, and "[S1] " will be added to the beginning of the prompt if not already present. Commas generally function as pauses. Exclamation points (and other non-bland punctuation) may lead to increased expressiveness but also potentially lower quality on occasion; improving controllability is an important direction for future work.
+
+The included text presets are stylistically in-distribution with the WhisperD transcription style.
+
+### Blockwise Generation
+
+`inference_blockwise.py` includes blockwise sampling, which allows generating audio in smaller blocks as well as producing continuations of existing audio (where the prefix and continuation are up to 30 seconds combined). The model released on HF is a fully fine-tuned model (not the LoRA as described in the blog). Blockwise generation enables audio streaming (not included in current code) since the S1-DAC decoder is causal. Blockwise functionality hasn't been thoroughly tested and may benefit from different (e.g., smaller) CFG scales.
+
+## License
+
+Code in this repo is MIT‑licensed except where file headers specify otherwise (e.g., autoencoder.py is Apache‑2.0).
+
+Regardless of our model license, audio outputs are CC-BY-NC-SA-4.0 due to the dependency on the Fish Speech S1-DAC autoencoder, which is CC-BY-NC-SA-4.0.
+
+We have chosen to release the Echo-TTS weights under CC-BY-NC-SA-4.0.
+
+For included audio prompts, see `audio_prompts/LICENSE`.
+
 ## Citation
 
 ```bibtex
 @misc{darefsky2025echo,
-  author = {Darefsky, Jordan},
-  title = {Echo-TTS},
-  year = {2025},
-  url = {https://jordandarefsky.com/blog/2025/echo/}
+    author = {Darefsky, Jordan},
+    title = {Echo-TTS},
+    year = {2025},
+    url = {https://jordandarefsky.com/blog/2025/echo/}
 }
 ```
