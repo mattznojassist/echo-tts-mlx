@@ -211,6 +211,7 @@ See [docs/QUANTIZATION.md](docs/QUANTIZATION.md) for detailed benchmarks.
 
 ## Documentation
 
+- **[User Guide](docs/GUIDE.md)** — setup, CLI reference, tips, troubleshooting
 - [Architecture](docs/ARCHITECTURE.md) — pipeline overview, model structure
 - [Audio Quality Controls](docs/AUDIO_QUALITY.md) — trim modes, truncation
 - [Quantization Guide](docs/QUANTIZATION.md) — usage, benchmarks, quality
