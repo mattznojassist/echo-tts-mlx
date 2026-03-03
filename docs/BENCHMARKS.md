@@ -73,10 +73,35 @@ All Tier 3 quality gates passed.
 | mxfp4 | Fastest for short/medium diffusion |
 | mixed | Best blend of speed and quality retention |
 
-## Raw Data and Historical Reports
+---
+
+## Methodology
+
+### Tiers
+
+- **Tier 1 — Component microbenchmarks:** Isolate individual pipeline stages (text encode, DiT forward, DAC decode, etc). 2 warmup runs + 5 measured runs, median reported.
+- **Tier 2 — Pipeline scaling:** End-to-end generation with step and sequence-length sweeps. 3 measured runs, 3s cooldown between benchmarks to avoid thermal throttling.
+- **Tier 3 — Cross-implementation standard:** Fixed test cases (A–D) with standardized text, speaker refs, and parameters for comparing across backends (MLX, CUDA, MPS).
+
+### MLX Timing
+
+MLX uses lazy evaluation — operations build a computation graph but don't execute until `mx.eval()`. All timing measurements include an `mx.eval()` barrier to capture actual GPU execution time.
+
+### Quality Gates
+
+Every benchmark producing audio verifies: deterministic output (same seed = identical bytes), non-silence (peak > 0.01), and minimum duration (> 0.5s).
+
+### Running Benchmarks
+
+```bash
+python benchmarks/run_benchmarks.py                    # All tiers
+python benchmarks/run_benchmarks.py --tier 1           # Microbenchmarks only
+python benchmarks/run_benchmarks.py --tier 3           # Cross-impl standard
+python benchmarks/run_benchmarks.py --output results.json
+python benchmarks/compare.py baseline.json current.json  # Compare two runs
+```
+
+## Raw Data
 
 - Raw benchmark JSON files are in `logs/` (gitignored)
-- Historical benchmark snapshots and implementation reports are archived in `docs/specs/`:
-  - `docs/specs/BENCHMARK_RESULTS_PHASE8.md`
-  - `docs/specs/BENCHMARK_RESULTS_MAC_MINI.md`
-  - `docs/specs/BENCHMARK_RESULTS_QUANTIZATION.md`
+- Historical snapshots and reports are archived in `logs/`

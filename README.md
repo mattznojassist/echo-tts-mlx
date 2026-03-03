@@ -75,7 +75,7 @@ echo-tts-mlx generate \
 echo-tts-mlx generate \
   --text "Hello, this is a cloned voice." \
   --speaker reference.wav \
-  --preset balanced \
+  --preset quality \
   --output cloned.wav
 ```
 
@@ -85,7 +85,7 @@ echo-tts-mlx generate \
 echo-tts-mlx generate \
   --text "Quantized inference test." \
   --quantize 8bit \
-  --preset fast \
+  --preset balanced \
   --output fast.wav
 ```
 
@@ -214,9 +214,9 @@ See [docs/QUANTIZATION.md](docs/QUANTIZATION.md) for detailed benchmarks.
 - [Architecture](docs/ARCHITECTURE.md) — pipeline overview, model structure
 - [Audio Quality Controls](docs/AUDIO_QUALITY.md) — trim modes, truncation
 - [Quantization Guide](docs/QUANTIZATION.md) — usage, benchmarks, quality
-- [Benchmark Spec](docs/BENCHMARK_SPEC.md) — methodology
-- [Benchmark Results](docs/BENCHMARKS.md) — detailed numbers
-- [Full Project Spec](docs/specs/SPEC.md) — implementation details
+- [Benchmarks](docs/BENCHMARKS.md) — results and methodology
+- [Project Spec](docs/SPEC.md) — full implementation spec
+- [Performance Spec](docs/PERFORMANCE_SPEC.md) — optimization strategies
 
 ## License
 
