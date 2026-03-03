@@ -1,4 +1,4 @@
-# Phase 8: Experimental Improvements Spec
+# Experimental Improvements Spec
 
 > **Status:** Draft
 >
@@ -8,7 +8,7 @@
 >
 > Each workstream is independent and can be tackled in either order.
 >
-> **Baseline:** echo-tts-mlx v1.0.0 (commit `f9b3846`, Phase 7)
+> **Baseline:** echo-tts-mlx v1.0.0 (commit `f9b3846`)
 
 ---
 
@@ -34,7 +34,7 @@ The tail pitch instability likely stems from:
 
 ### Implementation
 
-#### Phase 8.1a: Diagnostic Tooling
+#### Diagnostic Tooling
 
 Script: `scripts/tail_pitch_analysis.py`
 
@@ -64,7 +64,7 @@ For each sample:
 
 **Performance note:** `librosa.pyin` on a 30s clip takes ~1–2s. This is diagnostic-only — not in the generation hot path.
 
-#### Phase 8.1b: Improved Tail Trimming
+#### Improved Tail Trimming
 
 The improved trimmer lives in a new function in `sampler.py` alongside the existing `find_flattening_point`. It takes both latents and decoded audio and uses three signals:
 
@@ -124,7 +124,7 @@ echo-tts-mlx generate --text "Hello" --trim-mode f0 --output out.wav
 
 **Default stays `latent`** to avoid adding runtime cost. Users experiencing tail artifacts can opt into `energy` or `f0`.
 
-#### Phase 8.1c: Data-Driven Truncation Factor
+#### Data-Driven Truncation Factor
 
 The current fixed `truncation_factor=0.8` is a guess. Use diagnostic data from 8.1a to find optimal values.
 
@@ -212,7 +212,7 @@ nn.quantize(model, mode="mxfp4", group_size=32, bits=4,
                 else isinstance(mod, nn.Linear))
 ```
 
-### Phase 8.2a: MXFP4 Uniform Quantization
+### MXFP4 Uniform Quantization
 
 Add `mxfp4` as a new quantize mode alongside `none`, `8bit`, and `4bit`.
 
@@ -251,7 +251,7 @@ echo-tts-mlx generate --text "Hello" --quantize mxfp4 --output out.wav
 
 **Expected memory:** Similar to current affine 4-bit (~3,165 MB, 48% below float16). Quality is the variable — if MXFP4 keeps MCD under 10 dB, it's a major win.
 
-### Phase 8.2b: Per-Layer Sensitivity Sweep
+### Per-Layer Sensitivity Sweep
 
 Systematically identify which DiT blocks/components tolerate 4-bit quantization.
 
@@ -285,7 +285,7 @@ At ~10s each (short, 8-step): ~24 minutes total runtime. Practical on Mac mini.
 - Early blocks (0–7) more tolerant than late blocks (16–23)
 - Late attention layers most sensitive (fine-grained F0/prosody control)
 
-### Phase 8.2c: Mixed-Precision Policy
+### Mixed-Precision Policy
 
 Use sensitivity data from 8.2b to define a per-layer quantization policy.
 
@@ -317,7 +317,7 @@ Where `SENSITIVE_MODULES` is populated from the sweep results — the set of mod
 
 **This is the key innovation:** Instead of uniform 4-bit everywhere or uniform 8-bit everywhere, use the cheapest precision each layer can tolerate. Modules that handle it get MXFP4 (maximum compression), modules that don't get affine 8-bit (maximum quality).
 
-### Phase 8.2d: Save/Load for New Modes
+### Save/Load for New Modes
 
 **Quantize config format extension:**
 
@@ -374,7 +374,7 @@ All quality measurements use `scripts/quantize_quality_validation.py` methodolog
 
 The E2M1 format has only 4 representable magnitudes (0, 0.5, 1.0, 1.5). If DiT weights have distributions that need finer resolution, MXFP4 may not significantly improve over affine 4-bit. The smaller group_size (32 vs 64) helps, but may not compensate.
 
-**Mitigation:** Phase 8.2b (sensitivity sweep) runs early and gives us data before committing to the full mixed-policy implementation. If MXFP4 uniform is still catastrophic (MCD > 40 dB), pivot to:
+**Mitigation:** The sensitivity sweep runs early and gives us data before committing to the full mixed-policy implementation. If MXFP4 uniform is still catastrophic (MCD > 40 dB), pivot to:
 - Affine 4-bit with `group_size=32` (smaller groups, same format — may help)
 - MLP-only 4-bit (keep all attention at 8-bit)
 - Accept that 4-bit is infeasible for this model and document findings
@@ -396,19 +396,19 @@ The sweep data is valuable regardless — it characterizes the model's quantizat
 ## Implementation Order
 
 ```
-Phase 8.1a: Diagnostic tooling (tail pitch)
+1. Diagnostic tooling (tail pitch)
     ↓
-Phase 8.1b: Improved trimming
+2. Improved trimming
     ↓
-Phase 8.1c: Truncation sweep
+3. Truncation sweep
     ↓  (Workstream 1 complete)
-Phase 8.2a: MXFP4 uniform mode
+4. MXFP4 uniform mode
     ↓
-Phase 8.2b: Sensitivity sweep  ←── decision gate: is MXFP4 viable?
+5. Sensitivity sweep  ←── decision gate: is MXFP4 viable?
     ↓
-Phase 8.2c: Mixed-precision policy
+6. Mixed-precision policy
     ↓
-Phase 8.2d: Save/load + docs
+7. Save/load + docs
     ↓  (Workstream 2 complete)
 ```
 
@@ -451,4 +451,4 @@ Workstream 1 first because it fixes a user-audible quality issue with low risk. 
 
 *Draft: 2026-03-02*  
 *Revised: 2026-03-02 (dropped Workstream 3, added implementation details, clarified validation)*  
-*Baseline: echo-tts-mlx v1.0.0 (commit `f9b3846`, Phase 7)*
+*Baseline: echo-tts-mlx v1.0.0 (commit `f9b3846`)*
