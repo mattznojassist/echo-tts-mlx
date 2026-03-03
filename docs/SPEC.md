@@ -351,7 +351,7 @@ DAC(
 | `WindowLimitedTransformer` | ❌ Custom | Port from upstream (local attention with window) |
 | Causal padding | Manual | Left-pad convolutions: `pad = (kernel_size - 1) * dilation` |
 
-#### Feasibility Assessment (Phase 0)
+#### Feasibility Assessment
 
 Before committing to a full port:
 
@@ -359,7 +359,7 @@ Before committing to a full port:
 2. **Prototype Snake1d + ConvTranspose1d** in MLX. Both are straightforward with MLX 0.31+.
 3. **Option C (hybrid fallback):** Run autoencoder in PyTorch CPU if MLX port proves complex. Acceptable latency: ~100ms for 10s decode on M1 Pro.
 
-> **Go/no-go gate:** Phase 0 must produce a working MLX decode of a single latent frame before proceeding.
+> **Go/no-go gate:** Must produce a working MLX decode of a single latent frame before proceeding.
 
 ---
 
@@ -632,7 +632,7 @@ With 40 steps and CFG active for the first ~20:
 
 ## 5. Implementation Plan
 
-### Phase 0: DAC Autoencoder Feasibility Spike
+### DAC Autoencoder Feasibility
 
 > **Go/no-go gate:** Produce a working MLX single-frame decode before proceeding.
 
@@ -650,7 +650,7 @@ The DAC is more complex than initially assumed (24 transformer layers across qua
 
 **Deliverable:** Working single-frame decode + feasibility report + complexity assessment of the 24 transformer layers.
 
-### Phase 1: Weight Conversion
+### Weight Conversion
 
 1. Map full parameter trees for all three checkpoints (DiT, PCA, DAC). Produce `weight_map.json`.
 2. Implement `convert_weights.py`:
@@ -663,7 +663,7 @@ The DAC is more complex than initially assumed (24 transformer layers across qua
    - Outputs: `dit_weights.safetensors`, `dac_weights.safetensors`, `pca_state.safetensors`, `config.json`.
 3. Parity tests: single-layer forward pass comparison between frameworks.
 
-### Phase 2: Core DiT Model
+### Core DiT Model
 
 1. Implement `model.py` in MLX with all components from Section 2.3.
 2. Define `ModelConfig` dataclass matching Section 2.2 hyperparameters. Save as `config.json`.
@@ -674,9 +674,9 @@ The DAC is more complex than initially assumed (24 transformer layers across qua
    - `TransformerBlock`: fixed input → compare output.
    - `EchoDiT` full forward: single step → compare noise prediction.
 
-### Phase 3: Autoencoder Port
+### Autoencoder Port
 
-Based on Phase 0 outcome. **Both encode and decode paths are needed** (encode for speaker refs, decode for audio output).
+Based on the DAC feasibility assessment. **Both encode and decode paths are needed** (encode for speaker refs, decode for audio output).
 
 1. **Full port:** Implement `autoencoder.py` in MLX:
    - `Snake1d` activation
@@ -699,7 +699,7 @@ Based on Phase 0 outcome. **Both encode and decode paths are needed** (encode fo
    - Decode: z_q → waveform, compare against PyTorch (`atol=1e-3`)
    - Round-trip: audio → encode → decode → audio, compare quality
 
-### Phase 4: PCA + Sampler + Pipeline
+### PCA, Sampler & Pipeline
 
 1. Implement PCA transform (matrix multiply + bias):
    - `pca_encode(z, pca_state)` — (B, 1024, T) → (B, T, 80) for speaker reference processing
@@ -723,7 +723,7 @@ Based on Phase 0 outcome. **Both encode and decode paths are needed** (encode fo
    - Progress bar (tqdm or similar) for diffusion steps
 8. Validate: same text + speaker + predefined noise → compare output against PyTorch.
 
-### Phase 5: CLI, Packaging & Polish
+### CLI, Packaging & Polish
 
 1. Implement CLI with progress bar (Section 10).
 2. Set up `pyproject.toml` with entry points (Section 9).
@@ -731,11 +731,11 @@ Based on Phase 0 outcome. **Both encode and decode paths are needed** (encode fo
 4. Run benchmark suite.
 5. Publish to PyPI.
 
-### Phase 6: Quantization
+### Quantization
 
 Implement selective weight quantization for the DiT and encoder modules to reduce memory footprint by 50–75% while preserving audio quality. DAC autoencoder and PCA state remain at full precision.
 
-> **Prerequisite:** Phase 5 complete. Benchmarks established as baseline for quality regression testing.
+> **Prerequisite:** CLI, Packaging & Polish complete. Benchmarks established as baseline for quality regression testing.
 
 #### Architecture & Parameter Budget
 

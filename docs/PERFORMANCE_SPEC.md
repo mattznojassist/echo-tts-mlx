@@ -1,4 +1,4 @@
-# Phase 7: Performance Optimization Spec
+# Performance Optimization Spec
 
 > **Goal:** Reduce end-to-end generation wall time by 3–5× on Apple Silicon through software optimizations alone (no hardware changes, no retraining).
 >
@@ -373,7 +373,7 @@ Done:                             [DAC decode chunk 320-640 ~]  [remaining chunk
 
 ## Pre-Optimization Baseline
 
-Before any Phase 7 code changes, capture reference outputs for regression testing:
+Before any performance-optimization code changes, capture reference outputs for regression testing:
 
 ```bash
 # Save deterministic latent output at each precision for parity checks
@@ -399,12 +399,12 @@ Each optimization gets its own benchmark comparison:
 
 ```bash
 # Baseline (current, run once before any changes)
-python -m benchmarks.run_benchmarks --tier 1 --quantize 8bit --output logs/bench_phase7_baseline.json
-python -m benchmarks.run_benchmarks --tier 3 --quantize 8bit --output logs/bench_phase7_baseline_tier3.json
+python -m benchmarks.run_benchmarks --tier 1 --quantize 8bit --output logs/bench_perf_baseline.json
+python -m benchmarks.run_benchmarks --tier 3 --quantize 8bit --output logs/bench_perf_baseline_tier3.json
 
 # After Flash Attention (Opt 1)
 python -m benchmarks.run_benchmarks --tier 1 --quantize 8bit --output logs/bench_opt1_flash.json
-python -m benchmarks.compare logs/bench_phase7_baseline.json logs/bench_opt1_flash.json
+python -m benchmarks.compare logs/bench_perf_baseline.json logs/bench_opt1_flash.json
 
 # After mx.fast.rms_norm + rope (Opt 2)
 python -m benchmarks.run_benchmarks --tier 1 --quantize 8bit --output logs/bench_opt2_fast_ops.json
@@ -416,7 +416,7 @@ python -m benchmarks.run_benchmarks --tier 1 --quantize 8bit --output logs/bench
 # Full end-to-end with presets (Opt 4)
 python -m benchmarks.run_benchmarks --tier 3 --quantize 8bit --output logs/bench_final_32step.json
 python -m benchmarks.run_benchmarks --tier 3 --quantize 8bit --steps 16 --output logs/bench_final_16step.json
-python -m benchmarks.compare logs/bench_phase7_baseline_tier3.json logs/bench_final_32step.json
+python -m benchmarks.compare logs/bench_perf_baseline_tier3.json logs/bench_final_32step.json
 ```
 
 ---
