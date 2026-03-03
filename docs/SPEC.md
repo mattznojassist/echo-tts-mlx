@@ -351,7 +351,7 @@ DAC(
 | `WindowLimitedTransformer` | ❌ Custom | Port from upstream (local attention with window) |
 | Causal padding | Manual | Left-pad convolutions: `pad = (kernel_size - 1) * dilation` |
 
-#### Feasibility Assessment (Phase 0)
+#### Feasibility Assessment
 
 Before committing to a full port:
 
@@ -359,7 +359,7 @@ Before committing to a full port:
 2. **Prototype Snake1d + ConvTranspose1d** in MLX. Both are straightforward with MLX 0.31+.
 3. **Option C (hybrid fallback):** Run autoencoder in PyTorch CPU if MLX port proves complex. Acceptable latency: ~100ms for 10s decode on M1 Pro.
 
-> **Go/no-go gate:** Phase 0 must produce a working MLX decode of a single latent frame before proceeding.
+> **Go/no-go gate:** Must produce a working MLX decode of a single latent frame before proceeding.
 
 ---
 
@@ -632,7 +632,7 @@ With 40 steps and CFG active for the first ~20:
 
 ## 5. Implementation Plan
 
-### Phase 0: DAC Autoencoder Feasibility Spike
+### DAC Autoencoder Feasibility
 
 > **Go/no-go gate:** Produce a working MLX single-frame decode before proceeding.
 
@@ -650,7 +650,7 @@ The DAC is more complex than initially assumed (24 transformer layers across qua
 
 **Deliverable:** Working single-frame decode + feasibility report + complexity assessment of the 24 transformer layers.
 
-### Phase 1: Weight Conversion
+### Weight Conversion
 
 1. Map full parameter trees for all three checkpoints (DiT, PCA, DAC). Produce `weight_map.json`.
 2. Implement `convert_weights.py`:
@@ -663,7 +663,7 @@ The DAC is more complex than initially assumed (24 transformer layers across qua
    - Outputs: `dit_weights.safetensors`, `dac_weights.safetensors`, `pca_state.safetensors`, `config.json`.
 3. Parity tests: single-layer forward pass comparison between frameworks.
 
-### Phase 2: Core DiT Model
+### Core DiT Model
 
 1. Implement `model.py` in MLX with all components from Section 2.3.
 2. Define `ModelConfig` dataclass matching Section 2.2 hyperparameters. Save as `config.json`.
@@ -674,9 +674,9 @@ The DAC is more complex than initially assumed (24 transformer layers across qua
    - `TransformerBlock`: fixed input → compare output.
    - `EchoDiT` full forward: single step → compare noise prediction.
 
-### Phase 3: Autoencoder Port
+### Autoencoder Port
 
-Based on Phase 0 outcome. **Both encode and decode paths are needed** (encode for speaker refs, decode for audio output).
+Based on the DAC feasibility assessment. **Both encode and decode paths are needed** (encode for speaker refs, decode for audio output).
 
 1. **Full port:** Implement `autoencoder.py` in MLX:
    - `Snake1d` activation
@@ -699,7 +699,7 @@ Based on Phase 0 outcome. **Both encode and decode paths are needed** (encode fo
    - Decode: z_q → waveform, compare against PyTorch (`atol=1e-3`)
    - Round-trip: audio → encode → decode → audio, compare quality
 
-### Phase 4: PCA + Sampler + Pipeline
+### PCA, Sampler & Pipeline
 
 1. Implement PCA transform (matrix multiply + bias):
    - `pca_encode(z, pca_state)` — (B, 1024, T) → (B, T, 80) for speaker reference processing
@@ -723,7 +723,7 @@ Based on Phase 0 outcome. **Both encode and decode paths are needed** (encode fo
    - Progress bar (tqdm or similar) for diffusion steps
 8. Validate: same text + speaker + predefined noise → compare output against PyTorch.
 
-### Phase 5: CLI, Packaging & Polish
+### CLI, Packaging & Polish
 
 1. Implement CLI with progress bar (Section 10).
 2. Set up `pyproject.toml` with entry points (Section 9).
@@ -731,11 +731,11 @@ Based on Phase 0 outcome. **Both encode and decode paths are needed** (encode fo
 4. Run benchmark suite.
 5. Publish to PyPI.
 
-### Phase 6: Quantization
+### Quantization
 
 Implement selective weight quantization for the DiT and encoder modules to reduce memory footprint by 50–75% while preserving audio quality. DAC autoencoder and PCA state remain at full precision.
 
-> **Prerequisite:** Phase 5 complete. Benchmarks established as baseline for quality regression testing.
+> **Prerequisite:** CLI, Packaging & Polish complete. Benchmarks established as baseline for quality regression testing.
 
 #### Architecture & Parameter Budget
 
@@ -1208,6 +1208,379 @@ model.save_audio(audio, "out.wav")  # Saves at 44100 Hz
 | `--speaker-scale` | 1.5 | Scale when `--force-speaker` enabled |
 | `--verbose` | off | Progress bar + timing |
 | `--weights` | `~/.cache/echo-tts-mlx/` | Path to converted weight directory |
+
+## 11. Performance Optimizations
+
+This section captures implementation-oriented optimizations aimed at meeting the performance targets in Section 1.
+
+> **Goal:** Reduce end-to-end generation wall time by 3–5× on Apple Silicon through software optimizations alone (no hardware changes, no retraining).
+>
+> **Baseline (Mac mini M4, 8-bit, 32 steps):**
+> - Max-length generation (seq=640): **66.9s** (RT factor 0.27×)
+> - Medium clone (seq=300): **31.9s** (RT factor 0.43×)
+> - Short uncond (seq=100): **10.1s** (RT factor 0.09×)
+>
+> **Target:** Max-length under 20s, medium under 10s, short under 4s.
+>
+> (Overall performance targets are defined in Section 1.)
+
+---
+
+### Optimization 1: Fused Flash Attention
+
+**Impact estimate:** 1.5–2× speedup on DiT diffusion (80–90% of wall time)
+
+#### Current Implementation
+
+`model.py` lines 611–622 and 681–705 implement attention manually:
+
+```python
+# Self-attention (encoder blocks)
+scores = mx.matmul(q, mx.transpose(k, (0, 1, 3, 2))) / math.sqrt(int(q.shape[-1]))
+# ... masking ...
+attn = mx.softmax(scores, axis=-1)
+y = mx.matmul(attn, v)
+
+# Joint attention (DiT blocks) — same pattern with concatenated KV
+scores = mx.matmul(q, mx.transpose(k_full, (0, 1, 3, 2))) / math.sqrt(self.head_dim)
+# ... mask slicing per span ...
+attn = mx.softmax(scores, axis=-1)
+y = mx.matmul(attn, v_full)
+```
+
+This materializes the full `(B, H, T_q, T_kv)` attention matrix in memory. For seq=640 with 32 heads and 3× CFG batch, that's `3 × 32 × 640 × (640 + T_text + T_speaker)` floats — significant memory bandwidth pressure.
+
+#### Target Implementation
+
+Replace with `mx.fast.scaled_dot_product_attention`:
+
+```python
+y = mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=mask)
+```
+
+This is a fused Metal kernel that:
+- Never materializes the full attention matrix
+- Tiles the computation in SRAM
+- Fuses the scale → mask → softmax → matmul pipeline
+- Reduces memory bandwidth by O(T) factor
+
+#### Challenges
+
+1. **Joint attention masking:** `_joint_attention` slices the score matrix into spans (self, text, speaker) and applies different masks per span. `mx.fast.scaled_dot_product_attention` accepts a single mask tensor. Need to pre-build a combined `(B, 1, T_q, T_kv)` additive mask that encodes all spans. **Important:** With 3× CFG batching, the masks differ per batch element — text is zeroed in batch[1], speaker is zeroed in batch[2]. The mask must be `(B, 1, T_q, T_kv)`, not `(1, 1, T_q, T_kv)`.
+
+2. **Encoder self-attention:** `_self_attention` has optional causal masking and key masking. Can pass `mask="causal"` string for the pure-causal case; combined causal+key requires a pre-built additive mask.
+
+3. **Gate mechanism:** Post-attention `y = y * sigmoid(gate(x))` is outside the fused kernel. This is fine — it's a cheap element-wise op.
+
+4. **RoPE interaction:** RoPE is applied to Q and K before attention. The fused SDPA doesn't include RoPE — keep the existing RoPE application, feed rotated Q/K into SDPA.
+
+5. **Mask caching:** The joint attention mask is identical across all 24 DiT blocks within a diffusion step (same spans, same text/speaker masks). Build the mask **once per step** in the `forward` method and pass it to each `forward_step` call. Currently each block recomputes the mask implicitly via score slicing.
+
+#### Implementation Plan
+
+```python
+def _self_attention(self, x, *, prefix, causal, key_mask, query_mask, half_rotary):
+    # ... existing Q/K/V projection, reshape, norm, RoPE ...
+    
+    # Build mask
+    if causal and key_mask is not None:
+        mask = self._build_combined_mask(t, key_mask, causal=True)
+    elif causal:
+        mask = "causal"  # mx.fast.sdpa accepts this string
+    elif key_mask is not None:
+        mask = self._build_key_mask(t, key_mask)
+    else:
+        mask = None
+    
+    scale = 1.0 / math.sqrt(self.head_dim)
+    y = mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=mask)
+    y = _merge_heads(y, mx)
+    # ... gate, output projection ...
+
+def _joint_attention(self, x, *, layer_idx, kv_text, kv_speaker, text_mask, speaker_mask):
+    # ... existing Q/K/V projection, reshape, norm, RoPE, KV concat ...
+    
+    # Pre-build combined mask: (B, 1, T_q, T_kv_total)
+    mask = self._build_joint_mask(t, spans, text_mask, speaker_mask)
+    
+    scale = 1.0 / math.sqrt(self.head_dim)
+    y = mx.fast.scaled_dot_product_attention(q, k_full, v_full, scale=scale, mask=mask)
+    y = _merge_heads(y, mx)
+    # ... gate, output projection ...
+```
+
+#### Mask Builder
+
+```python
+def _build_joint_mask(self, b, t_q, spans, text_mask, speaker_mask):
+    """Build additive attention mask for joint attention.
+    
+    Returns: (B, 1, T_q, T_kv) float16 tensor where 0.0 = attend, -inf = ignore.
+    
+    With 3× CFG batch, masks differ per batch element:
+      batch[0] = conditioned (text + speaker active)
+      batch[1] = uncond text (text zeroed)
+      batch[2] = uncond speaker (speaker zeroed)
+    The text_mask and speaker_mask are already (B, T) with this CFG
+    replication applied upstream by the sampler.
+    """
+    mx = self.mx
+    parts = []
+    for name, length in spans:
+        if name == "self":
+            parts.append(mx.zeros((b, 1, t_q, length), dtype=mx.float16))
+        elif name == "text" and text_mask is not None:
+            # text_mask: (B, T_text) → (B, 1, 1, T_text) → broadcast to (B, 1, T_q, T_text)
+            inv = (1.0 - text_mask.astype(mx.float16)) * NEG_INF
+            part = mx.reshape(inv, (b, 1, 1, length))
+            parts.append(mx.broadcast_to(part, (b, 1, t_q, length)))
+        elif name == "speaker" and speaker_mask is not None:
+            inv = (1.0 - speaker_mask.astype(mx.float16)) * NEG_INF
+            part = mx.reshape(inv, (b, 1, 1, length))
+            parts.append(mx.broadcast_to(part, (b, 1, t_q, length)))
+        else:
+            parts.append(mx.zeros((b, 1, t_q, length), dtype=mx.float16))
+    return mx.concatenate(parts, axis=-1)
+```
+
+> **Note:** This mask is invariant across blocks within a step. Build it once in `forward` and reuse for all 24 DiT blocks in the step.
+
+#### Parity Gate
+
+The Flash Attention implementation must be numerically close to the current implementation:
+- No-quantize (float16): `atol=1e-5, rtol=1e-4`
+- 8-bit: `atol=1e-4, rtol=1e-3`
+
+---
+
+### Optimization 2: `mx.fast.rms_norm` and `mx.fast.rope`
+
+**Impact estimate:** 1.05–1.15× speedup in attention blocks (small but easy)
+
+#### Current Implementation
+
+- RMSNorm is implemented manually and called frequently.
+- RoPE is implemented manually via sin/cos and concatenation.
+
+#### Target Implementation
+
+Use MLX fused ops:
+- `mx.fast.rms_norm` for per-head and per-token norms
+- `mx.fast.rope` (or `mlx.nn.RoPE`) for rotary embeddings
+
+#### Challenges
+
+1. **Per-head RMSNorm:** Q/K normalization uses `(H, D)` shaped weights, not a single `(model_dim,)` weight. Ensure `mx.fast.rms_norm` supports this. If not, keep the manual per-head norm (it’s not the main bottleneck compared to attention).
+
+2. **Half-rotary:** JointAttention applies RoPE to only half the heads. `mx.fast.rope` expects standard head layout; may need to split heads, apply RoPE to the first half, concatenate.
+
+3. **Masking parity:** Fused ops must preserve attention masking behavior exactly.
+
+#### Implementation Plan
+
+1. Replace manual RMSNorm in `RMSNorm.__call__` with `mx.fast.rms_norm` where possible.
+2. Replace manual RoPE with `mx.fast.rope` or `mlx.nn.RoPE` (validate against upstream).
+3. Keep fallback paths if fused ops don’t support the required shapes.
+
+#### Parity Gate
+
+- Generate fixed test vectors for Q/K/V and compare outputs pre/post change.
+- Ensure no change in output audio for deterministic seeds beyond tolerance.
+
+---
+
+### Optimization 3: `mx.compile` Graph Fusion
+
+**Impact estimate:** 1.1–1.3× speedup on DiT forward pass (depends on graph stability)
+
+#### What to Compile
+
+Compile the most stable, repeated compute path:
+- The DiT forward pass (`model.forward_step`) inside the diffusion loop
+- Potentially the full sampler step if shapes are stable
+
+#### Implementation
+
+Use `mx.compile` to fuse the attention + MLP + AdaLN blocks into fewer kernels and reduce Python overhead.
+
+#### Challenges
+
+1. **Dynamic shapes:** Variable sequence lengths (trimmed output, variable text/speaker lengths) can cause recompiles.
+2. **Control flow:** Conditional CFG logic changes batch size (1 vs 3) across steps. Compilation must either handle both or compile separate graphs.
+3. **Memory:** Compiled graphs may increase peak memory usage.
+
+#### Implementation Plan
+
+1. Create a compiled wrapper for the core DiT forward step at fixed shapes (seq length, text/speaker lengths).
+2. Gate compilation behind a flag (e.g., `--compile`).
+3. Maintain separate compiled graphs for batch=1 and batch=3 CFG cases.
+4. Benchmark and verify no numerical regressions beyond tolerance.
+
+#### Parity Gate
+
+- Ensure parity on deterministic latent outputs (`generate_latents`) for fixed seeds and shapes.
+
+---
+
+### Optimization 4: Reduced Diffusion Steps
+
+**Impact estimate:** ~2× speedup at 16 steps vs 32 (algorithmic, compounds with other optimizations)
+
+#### Current Behavior
+
+Default presets use 32 diffusion steps (or 40 in upstream examples). This dominates wall time.
+
+#### Implementation
+
+Add presets that reduce steps:
+
+| Preset | Steps | Est. Time (max, 8-bit) | Quality |
+|---|---|---|---|
+| quality | 32 | 66.9s (baseline) | Best |
+| balanced | 16 | ~33s | Minor prosody loss |
+| fast | 8 | ~17s | Noticeable smoothing |
+| draft | 4 | ~8s | Preview only |
+
+#### Quality Impact
+
+- Fewer steps can reduce detail and prosody accuracy.
+- For voice cloning, fewer steps may reduce speaker fidelity.
+
+#### CLI Changes
+
+Expose presets via CLI flags. If CLI already supports `--steps`, presets should be a convenience layer that maps to step counts and other defaults.
+
+#### Validation
+
+- Generate at each preset, compute MCD vs 32-step baseline
+- Tier 3 cases at each preset
+- Document quality/speed trade-off table
+
+> **Note:** These time estimates assume no other optimizations. With Flash Attention + mx.fast ops, "balanced" would be ~8–10s.
+
+---
+
+### Optimization 5: Streaming DAC Decode
+
+**Impact estimate:** Eliminates decode latency from critical path (8–15% of wall time)
+
+#### Current Behavior
+
+DAC decode runs after all diffusion steps complete. For max-length (seq=640), DAC decode takes ~1.7s.
+
+#### Target
+
+Overlap DAC decode with the final diffusion steps using pipeline parallelism:
+
+```
+Step 30: [DiT forward ~~~~~~~~]
+Step 31: [DiT forward ~~~~~~~~]  [DAC decode chunk 0-160 ~~~]
+Step 32: [DiT forward ~~~~~~~~]  [DAC decode chunk 160-320 ~]  [DAC decode chunk 0-160 → audio out]
+Done:                             [DAC decode chunk 320-640 ~]  [remaining chunks → audio out]
+```
+
+#### Challenges
+
+1. **DAC expects full latent sequence:** The Fish S1-DAC operates on the complete `(1, 80, T)` tensor. Chunked decode may produce discontinuities at chunk boundaries without overlap-add.
+
+2. **MLX lazy evaluation:** MLX's lazy eval model means we'd need explicit `mx.eval()` calls to force compute ordering. The current `eval_step` callback in the sampler could be extended.
+
+3. **Complexity vs payoff:** 1.7s savings on a 67s pipeline is ~2.5%. May not be worth the implementation complexity.
+
+#### Recommendation
+
+**Defer.** The payoff is small relative to Optimizations 1–4. Revisit if the other optimizations bring total time down enough that DAC decode becomes a larger percentage.
+
+---
+
+### Implementation Order
+
+| Priority | Optimization | Est. Speedup | Effort | Dependencies |
+|---|---|---|---|---|
+| **P0** | Flash Attention | 1.5–2× | Medium (1–2 days) | None |
+| **P1** | `mx.fast.rms_norm` + `rope` | 1.05–1.15× | Low (half day) | None |
+| **P1** | Quality presets (step reduction) | 2× at "balanced" | Low (half day) | None |
+| **P2** | `mx.compile` graph fusion | 1.1–1.3× | Medium (1 day) | P0 (compile the optimized code) |
+| **P3** | Streaming DAC decode | 1.02–1.03× | High (2 days) | Defer |
+
+**Combined estimate (P0 + P1 + P2 at 16 steps):**
+- Multiplicative: 1.75× × 1.1× × 2× × 1.2× = **~4.6×**
+- Max-length: 66.9s → **~14.5s** (RT factor ~1.3×)
+- Medium: 31.9s → **~6.9s** (RT factor ~2.0×)
+- Short: 10.1s → **~2.2s** (RT factor ~0.4×)
+
+> **Caveat:** Speedups are not perfectly multiplicative. Flash Attention and `mx.compile` both reduce memory bandwidth pressure — once Flash Attention eliminates the attention bottleneck, `mx.compile` may see diminished returns on the attention path (though it still helps MLP/AdaLN). Conservative estimate: **3–4× combined** rather than 4.6×. Step reduction is the only optimization that compounds independently (it's purely algorithmic).
+
+---
+
+### Pre-Optimization Baseline
+
+Before any performance-optimization code changes, capture reference outputs for regression testing:
+
+```bash
+# Save deterministic latent output at each precision for parity checks
+python -c "
+import mlx.core as mx
+from echo_tts_mlx.pipeline import EchoTTS
+import numpy as np
+
+for mode in ['none', '8bit']:
+    model = EchoTTS.from_pretrained('weights/converted', dtype='float16', quantize=mode)
+    latents = model.generate_latents(text='[S1] Hello world.', num_steps=4, seed=42, sequence_length=16)
+    mx.eval(latents)
+    np.save(f'logs/baseline_latents_{mode}.npy', np.array(latents))
+    print(f'{mode}: saved {np.array(latents).shape}')
+"
+```
+
+These `.npy` files serve as the regression reference for parity gates.
+
+### Benchmark Plan
+
+Each optimization gets its own benchmark comparison:
+
+```bash
+# Baseline (current, run once before any changes)
+python -m benchmarks.run_benchmarks --tier 1 --quantize 8bit --output logs/bench_perf_baseline.json
+python -m benchmarks.run_benchmarks --tier 3 --quantize 8bit --output logs/bench_perf_baseline_tier3.json
+
+# After Flash Attention (Opt 1)
+python -m benchmarks.run_benchmarks --tier 1 --quantize 8bit --output logs/bench_opt1_flash.json
+python -m benchmarks.compare logs/bench_perf_baseline.json logs/bench_opt1_flash.json
+
+# After mx.fast.rms_norm + rope (Opt 2)
+python -m benchmarks.run_benchmarks --tier 1 --quantize 8bit --output logs/bench_opt2_fast_ops.json
+python -m benchmarks.compare logs/bench_opt1_flash.json logs/bench_opt2_fast_ops.json
+
+# After mx.compile (Opt 3)
+python -m benchmarks.run_benchmarks --tier 1 --quantize 8bit --output logs/bench_opt3_compile.json
+
+# Full end-to-end with presets (Opt 4)
+python -m benchmarks.run_benchmarks --tier 3 --quantize 8bit --output logs/bench_final_32step.json
+python -m benchmarks.run_benchmarks --tier 3 --quantize 8bit --steps 16 --output logs/bench_final_16step.json
+python -m benchmarks.compare logs/bench_perf_baseline_tier3.json logs/bench_final_32step.json
+```
+
+---
+
+### Parity & Quality Gates
+
+| Gate | Criterion |
+|---|---|
+| Numerical parity (no-quantize) | `allclose(atol=1e-5, rtol=1e-4)` vs pre-optimization baseline |
+| Numerical parity (8-bit) | `allclose(atol=1e-4, rtol=1e-3)` vs pre-optimization baseline |
+| Test suite | All 144+ tests pass |
+| Tier 1 regression | No component slower than baseline (within noise margin) |
+| Quality (presets) | MCD table published for each preset vs 32-step |
+
+---
+
+### Non-Goals
+
+- **Retraining / distillation:** Requires GPU cluster time and training data pipeline. Out of scope.
+- **Custom Metal kernels:** Writing raw Metal shaders is high-effort and MLX's fused ops cover the main cases.
+- **Neural Engine (ANE):** MLX doesn't support ANE dispatch. The GPU path is the only option.
+- **Multi-device / distributed:** Single-device only.
 
 ---
 

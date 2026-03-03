@@ -122,7 +122,6 @@ model.save_audio(audio, "output.wav")
 - [Quantization Guide](docs/QUANTIZATION.md) — usage, benchmarks, quality
 - [Benchmarks](docs/BENCHMARKS.md) — results and methodology
 - [Project Spec](docs/SPEC.md) — full implementation spec
-- [Performance Spec](docs/PERFORMANCE_SPEC.md) — optimization strategies
 
 ## License
 
