@@ -185,9 +185,9 @@ See the Quantization section below for details.
 
 | Preset | Steps | Speed | Use Case |
 |---|---|---|---|
-| **fast** | 8 | Fastest | Quick previews, iteration |
-| **balanced** | 16 | Recommended | Good quality/speed balance |
-| **quality** | 32 | Slower | Production use |
+| **fast** | 8 | Fastest | Experimental |
+| **balanced** | 16 | Balanced | OK quality |
+| **quality** | 32 | Slower | Good quality |
 | **ultra** | 40 | Slowest | Maximum quality |
 
 Override steps manually with `--steps N`.
@@ -196,12 +196,12 @@ Override steps manually with `--steps N`.
 
 Reduce memory usage and increase speed:
 
-| Mode | Memory | Speed | Quality | Recommendation |
-|---|---|---|---|---|
-| **f16** | ~6.0 GB | 1.0× (baseline) | Reference | Maximum quality |
-| **8-bit** | ~4.0 GB | 1.2-1.4× faster | MCD 2.9-6.5 dB | **Recommended for production** |
-| **mxfp4** | ~3.5 GB | 1.4-1.5× faster | Experimental | Research only |
-| **mixed** | ~3.8 GB | 1.3-1.4× faster | Experimental | Research only |
+| Mode | Memory | Speed | Quality |
+|---|---|---|---|
+| **f16** | ~6.0 GB | 1.0× (baseline) | Reference |
+| **8-bit** | ~4.0 GB | 1.2-1.4× faster | MCD 2.9-6.5 dB |
+| **mxfp4** | ~3.5 GB | 1.4-1.5× faster | Experimental |
+| **mixed** | ~3.8 GB | 1.3-1.4× faster | Experimental |
 
 Use `--quantize 8bit` for the best quality/speed/memory balance.
 
