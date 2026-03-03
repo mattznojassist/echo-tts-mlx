@@ -27,16 +27,6 @@ You are responsible for complying with local laws regarding biometric data and v
 **Requirements:** macOS with Apple Silicon (M1+), Python >= 3.10
 
 ```bash
-# From source
-pip install .
-
-# With conversion tools (requires PyTorch)
-pip install ".[convert]"
-
-# Development
-pip install ".[dev]"
-
-# Or via requirements.txt
 pip install -r requirements.txt
 ```
 
