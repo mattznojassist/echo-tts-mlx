@@ -1,6 +1,5 @@
 # Experimental Improvements Spec
 
-> **Status:** Draft
 >
 > **Scope:** Two workstreams addressing experimental items from the v1.0.0 README:
 > 1. Tail pitch (F0) investigation & fix
@@ -449,6 +448,6 @@ Workstream 1 first because it fixes a user-audible quality issue with low risk. 
 
 ---
 
-*Draft: 2026-03-02*  
+*Created: 2026-03-02*  
 *Revised: 2026-03-02 (dropped Workstream 3, added implementation details, clarified validation)*  
 *Baseline: echo-tts-mlx v1.0.0 (commit `f9b3846`)*
