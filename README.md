@@ -27,9 +27,6 @@ You are responsible for complying with local laws regarding biometric data and v
 **Requirements:** macOS with Apple Silicon (M1+), Python >= 3.10
 
 ```bash
-# From PyPI (once published)
-pip install echo-tts-mlx
-
 # From source
 pip install .
 
