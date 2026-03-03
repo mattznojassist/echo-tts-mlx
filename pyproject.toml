@@ -52,6 +52,10 @@ echo-tts-mlx = "echo_tts_mlx.cli:main"
 
 [project.urls]
 Repository = "https://github.com/mattznojassist/echo-tts-mlx"
+Upstream = "https://github.com/jordandare/echo-tts"
+"Upstream Model" = "https://huggingface.co/jordand/echo-tts-base"
+"Upstream Demo" = "https://huggingface.co/spaces/jordand/echo-tts-preview"
+"Technical Blog" = "https://jordandarefsky.com/blog/2025/echo/"
 
 [tool.setuptools.packages.find]
 where = ["src"]

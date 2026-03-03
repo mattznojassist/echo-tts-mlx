@@ -33,6 +33,7 @@ ADAPTIVE_TRUNCATION: dict[int, float] = {
 }
 QUALITY_PRESETS: dict[str, dict[str, float | int | None | str]] = {
     "quality": {"num_steps": 32, "truncation_factor": "auto"},
+    "ultra": {"num_steps": 40, "truncation_factor": "auto"},
     "balanced": {"num_steps": 16, "truncation_factor": "auto"},
     "fast": {"num_steps": 8, "truncation_factor": "auto"},
     "draft": {"num_steps": 4, "truncation_factor": "auto"},

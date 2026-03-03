@@ -1,0 +1,7 @@
+mlx>=0.31.0
+numpy
+soundfile
+soxr
+huggingface_hub
+safetensors
+tqdm

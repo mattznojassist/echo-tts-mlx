@@ -1,4 +1,26 @@
-"""MLX implementation for Fish S1-DAC inference with converted checkpoints."""
+# Copyright 2025 Jordan Darefsky (original Echo-TTS)
+# Copyright 2026 Matthew Znoj (MLX port)
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# Modified from the original Echo-TTS autoencoder implementation:
+# - Ported to MLX
+# - Adapted for converted checkpoint format
+
+"""MLX implementation for the Fish S1-DAC autoencoder.
+
+Inference-only port mirroring the upstream PyTorch reference.
+"""
 
 from __future__ import annotations
 
