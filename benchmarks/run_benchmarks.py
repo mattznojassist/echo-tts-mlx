@@ -1278,7 +1278,7 @@ def _measure_blockwise_once(
                 block_diffusion_s.append(max(0.0, now - block_diffusion_starts[current_block_idx]))
             current_block_idx += 1
 
-    def _on_block_complete(block_idx: int, _total_blocks: int, _block_audio: Any) -> None:
+    def _on_block_complete(block_idx: int, _total_blocks: int, _data: Any) -> None:
         nonlocal ttfb_audio_s, last_block_done
         now = time.perf_counter()
         if 0 <= block_idx < len(block_wall_starts):
@@ -1288,6 +1288,19 @@ def _measure_blockwise_once(
         last_block_done = now
 
     t_origin = time.perf_counter()
+    # IMPLEMENTATION NOTE: Monkey-patching model.get_kv_cache_latent and
+    # pipeline.encode_continuation to measure sub-operation timing.
+    #
+    # This works because generate_blockwise calls these via attribute lookup
+    # on each invocation (self.model.get_kv_cache_latent / self.encode_continuation),
+    # so the replacement is picked up at runtime.
+    #
+    # Limitations:
+    # - Not thread-safe with shared model/pipeline instances.
+    # - Would break if generate_blockwise cached method references ahead of time.
+    # - A cleaner design would pass explicit timing hooks into the pipeline API.
+    #
+    # try/finally below always restores the original bound methods.
     model.get_kv_cache_latent = _timed_get_kv
     if continuation_audio is not None:
         pipeline.encode_continuation = _timed_encode_continuation
@@ -1302,6 +1315,7 @@ def _measure_blockwise_once(
             "cfg_scale_speaker": cfg.cfg_scale_speaker,
             "truncation_factor": cfg.truncation_factor,
             "trim_latents": True,
+            "decode_intermediate_blocks": False,
             "progress_callback": _on_progress,
             "on_block_complete": _on_block_complete,
         }
@@ -1855,11 +1869,17 @@ def _run_tier3(
 
             def _on_progress(step: int, _total_steps: int, _t: float, _cfg_active: bool) -> None:
                 nonlocal ttfb_diffusion_s
+                # NOTE: Tier 3 diffusion progress timestamps are approximate because
+                # we cannot reliably reach inside the sampler from this callback to
+                # evaluate the current diffusion tensor before reading the clock.
                 if step == num_steps and math.isnan(ttfb_diffusion_s):
                     ttfb_diffusion_s = time.perf_counter() - t0
 
             def _on_block_complete(block_idx: int, _total_blocks: int, _block_audio: Any) -> None:
                 nonlocal ttfb_audio_s
+                # mx.eval() barrier: force lazy MLX work to complete before timing.
+                # Without this, callback timestamps can under-report GPU compute time.
+                self.runtime.mx.eval(_block_audio)
                 if block_idx == 0 and math.isnan(ttfb_audio_s):
                     ttfb_audio_s = time.perf_counter() - t0
 

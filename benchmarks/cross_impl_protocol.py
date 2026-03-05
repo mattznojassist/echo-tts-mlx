@@ -27,6 +27,10 @@ class StandardCase:
     num_steps: int
     speaker_seconds: int | None
     block_sizes: list[int] | None = None
+    """Blockwise frame counts per block.
+
+    Only set for cases produced by build_blockwise_cases(). Standard cases use None.
+    """
 
 
 def build_standard_cases() -> list[StandardCase]:

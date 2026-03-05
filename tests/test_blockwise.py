@@ -6,6 +6,7 @@ import importlib.util
 from pathlib import Path
 import subprocess
 import sys
+import types
 import warnings
 
 import numpy as np
@@ -284,6 +285,115 @@ def test_speaker_kv_no_drift_after_many_blocks():
 
     assert old_drift > 1e-7
     assert new_drift == 0.0
+
+
+def test_generate_blockwise_no_decode_passes_latents(monkeypatch: pytest.MonkeyPatch):
+    from echo_tts_mlx.pipeline import EchoTTS
+    import echo_tts_mlx.pipeline as pipeline_mod
+
+    class _DummyRandom:
+        @staticmethod
+        def seed(_seed: int | None) -> None:
+            return None
+
+        @staticmethod
+        def normal(shape, dtype=np.float32):
+            return np.zeros(shape, dtype=dtype)
+
+    class _DummyMx:
+        float32 = np.float32
+        bool_ = np.bool_
+        random = _DummyRandom()
+
+        @staticmethod
+        def zeros(shape, dtype=np.float32):
+            return np.zeros(shape, dtype=dtype)
+
+        @staticmethod
+        def zeros_like(x):
+            return np.zeros_like(x)
+
+        @staticmethod
+        def ones(shape, dtype=np.bool_):
+            return np.ones(shape, dtype=dtype)
+
+        @staticmethod
+        def concatenate(items, axis=0):
+            return np.concatenate(items, axis=axis)
+
+        @staticmethod
+        def array(values, dtype=None):
+            return np.array(values, dtype=dtype)
+
+        @staticmethod
+        def eval(*_values):
+            return None
+
+    class _DummyModel:
+        has_blockwise_modules = True
+
+        @staticmethod
+        def get_kv_cache_text(text_ids, text_mask):
+            kv = [(np.zeros((1, 1, 1, 1), dtype=np.float32), np.zeros((1, 1, 1, 1), dtype=np.float32))]
+            return kv, text_mask
+
+        @staticmethod
+        def get_kv_cache_speaker(speaker_latents, speaker_mask):
+            kv = [(np.zeros((1, 1, 1, 1), dtype=np.float32), np.zeros((1, 1, 1, 1), dtype=np.float32))]
+            return kv, speaker_mask
+
+    dummy = types.SimpleNamespace()
+    dummy.mx = _DummyMx()
+    dummy.model = _DummyModel()
+    dummy.config = types.SimpleNamespace(
+        speaker_patch_size=4,
+        latent_size=80,
+        max_latent_length=640,
+    )
+    dummy._repeat_kv_cache = lambda kv, repeats: kv * int(repeats)
+    dummy.prepare_text = lambda _text: (
+        np.array([[1, 2, 3]], dtype=np.int32),
+        np.ones((1, 3), dtype=np.bool_),
+    )
+    dummy.prepare_speaker_latents = lambda **_kwargs: (
+        np.zeros((1, 4, 80), dtype=np.float32),
+        np.ones((1, 4), dtype=np.bool_),
+    )
+    dummy.encode_continuation = lambda **_kwargs: (_ for _ in ()).throw(AssertionError("not expected"))
+
+    decode_calls: list[tuple[tuple[int, ...], bool]] = []
+
+    def _decode_latents(latents, *, trim_latents=True, **_kwargs):
+        decode_calls.append((tuple(np.asarray(latents).shape), bool(trim_latents)))
+        return np.zeros((1, 1, 16), dtype=np.float32)
+
+    dummy.decode_latents = _decode_latents
+
+    callback_payload_shapes: list[tuple[int, ...]] = []
+
+    def _on_block_complete(_idx: int, _total: int, payload) -> None:
+        callback_payload_shapes.append(tuple(np.asarray(payload).shape))
+
+    def _fake_sampler(**kwargs):
+        on_block_complete = kwargs["on_block_complete"]
+        block_latents = np.zeros((1, 32, 80), dtype=np.float32)
+        on_block_complete(0, 1, block_latents)
+        return np.zeros((1, 32, 80), dtype=np.float32)
+
+    monkeypatch.setattr(pipeline_mod, "sample_blockwise_euler_cfg", _fake_sampler)
+
+    out = EchoTTS.generate_blockwise(
+        dummy,
+        text="[S1] test",
+        block_sizes=[32],
+        num_steps=2,
+        decode_intermediate_blocks=False,
+        on_block_complete=_on_block_complete,
+    )
+
+    assert tuple(np.asarray(out).shape) == (1, 1, 16)
+    assert callback_payload_shapes == [(1, 32, 80)]
+    assert decode_calls == [((1, 32, 80), True)]
 
 
 @needs_blockwise

@@ -614,6 +614,7 @@ class EchoTTS:
         trim_mode: str = "latent",
         return_latents: bool = False,
         on_block_complete: Callable[[int, int, Any], None] | None = None,
+        decode_intermediate_blocks: bool = True,
         progress_callback: Callable[[int, int, float, bool], None] | None = None,
     ):
         """Generate waveform from text using sequential blockwise latent sampling."""
@@ -774,8 +775,11 @@ class EchoTTS:
         def _on_block_done(block_idx: int, total_blocks: int, block_latents: Any) -> None:
             if on_block_complete is None:
                 return
-            block_audio = self.decode_latents(block_latents, trim_latents=False)
-            on_block_complete(block_idx, total_blocks, block_audio)
+            if decode_intermediate_blocks:
+                block_audio = self.decode_latents(block_latents, trim_latents=False)
+                on_block_complete(block_idx, total_blocks, block_audio)
+            else:
+                on_block_complete(block_idx, total_blocks, block_latents)
 
         latents = sample_blockwise_euler_cfg(
             prefix_latent=prefix_latent,
