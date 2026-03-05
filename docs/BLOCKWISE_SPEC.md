@@ -803,8 +803,49 @@ Note the lower `cfg_scale_speaker` (5.0 vs 8.0) — the upstream examples use a 
 4. ✅ Added current `generate_blockwise(..., decode_intermediate_blocks=True)` callback contract
 5. ✅ Documented blockwise `on_step` semantics (`step=1..num_steps` per block)
 
+**Review 3 (v1.2 → v1.3, 2026-03-05):** Post-implementation code review. 16 findings across 3 severity levels, all resolved. Source review: `logs/BLOCKWISE_BENCHMARKS_REVIEW.md`. Fixes implemented in commits `aa024e6` (Batch 1), `d3eeff3` (Batch 2), `5c78f81` (Batch 3).
+
+*Batch 1 — Correctness:*
+1. 🔴 **C1 — Sampler step counter:** `sample_blockwise_euler_cfg` was emitting global step count via `on_step`. Changed to per-block steps (1..num_steps), matching standard sampler semantics. Benchmark `_on_progress` updated to track `current_block_idx` explicitly.
+2. 🔴 **C2 — Custom RoPE:** `_apply_rotary_at_positions` implements RoPE manually because `mx.fast.rope` only accepts scalar offsets (can't do non-contiguous positions like `[0,4,8,12]`). Added docstrings documenting why, plus parity tests against `mx.fast.rope` for contiguous cases.
+3. 🔴 **S2 — Speaker KV drift:** Repeated in-place multiply/divide across blocks accumulated floating-point error. Introduced immutable `kv_speaker_cond_unscaled` snapshot; scale and restore now derive from snapshot each block.
+4. 🔴 **C3+C4 — Latent encoder masking + block 0 visibility:** Added upstream reference comments, `_encode_latent` docstring, latent visibility explanation. Added tests for encoder output shape, zero-padded regions, and visibility masks for block 0 (with/without continuation) and block 1.
+
+*Batch 2 — Benchmark Accuracy:*
+5. 🟠 **S1 — Block decode overhead:** Added `decode_intermediate_blocks` parameter to `generate_blockwise`. Benchmarks pass `False` to exclude per-block DAC decode from timing. CLI keeps `True` default for streaming.
+6. 🟠 **S6 — Tier 3 eval barriers:** Added `mx.eval()` in `on_block_complete` callback. Progress callback documented as approximate (no reliable tensor to eval mid-step from outside sampler).
+7. 🟠 **S5 — Compare script coverage:** Added `_print_blockwise_all` (generic iteration over all `bench_blockwise_*` keys) and `_print_tier3_blockwise` comparison.
+8. 🟡 **S3 — Monkey-patching documentation:** Added block comment explaining why, how, and limitations of monkey-patching `get_kv_cache_latent` / `encode_continuation` for timing.
+9. 🟡 **S4 — StandardCase docstring:** Added field docstring on `block_sizes` explaining it's only set by `build_blockwise_cases()`.
+
+*Batch 3 — Documentation:*
+10. 🟡 **M1 — BLOCKWISE_SPEC.md accuracy:** This file — reviewed against implementation, corrected constraints, callback contracts, sampler semantics.
+11. 🟡 **M3 — ARCHITECTURE.md + GUIDE.md:** Aligned blockwise limit wording with `max_latent_length`.
+12. 🟡 **M4 — README.md:** Verified, no correction needed.
+13. 🟡 **M6 — CLI --filter help:** Added descriptive help text with examples.
+14. 🟡 **M5 — Synthetic audio docstring:** Documented that continuation benchmarks use synthetic input.
+15. 🟡 **M2 — BENCHMARKS.md:** Added blockwise placeholder section.
+
+*Tests added (13 total):*
+
+| Test | File |
+|---|---|
+| `test_blockwise_on_step_emits_per_block_steps` | `tests/test_sampler.py` |
+| `test_custom_rope_matches_fast_rope` | `tests/test_blockwise.py` |
+| `test_custom_rope_with_offset_matches_fast_rope` | `tests/test_blockwise.py` |
+| `test_custom_rope_non_contiguous_positions` | `tests/test_blockwise.py` |
+| `test_speaker_kv_no_drift_after_many_blocks` | `tests/test_blockwise.py` |
+| `test_encode_latent_output_shape` | `tests/test_blockwise.py` |
+| `test_encode_latent_zero_padded_region` | `tests/test_blockwise.py` |
+| `test_latent_visibility_block0_no_continuation` | `tests/test_blockwise.py` |
+| `test_latent_visibility_block0_with_continuation` | `tests/test_blockwise.py` |
+| `test_latent_visibility_block1` | `tests/test_blockwise.py` |
+| `test_generate_blockwise_no_decode_passes_latents` | `tests/test_blockwise.py` |
+| `test_compare_finds_all_blockwise_keys` | `tests/test_benchmarks_compare.py` |
+| `test_compare_tier3_blockwise` | `tests/test_benchmarks_compare.py` |
+
 ---
 
-_Specification version: 1.2_
+_Specification version: 1.3_
 _Date: 2026-03-05_
 _Author: Larry 🦞_
