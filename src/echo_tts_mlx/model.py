@@ -260,6 +260,16 @@ def _apply_half_rotary(x: Any, mx: Any, offset: int = 0) -> Any:
 
 
 def _apply_rotary_at_positions(x: Any, positions: Any, mx: Any, theta: float = 10000.0) -> Any:
+    """Apply RoPE at arbitrary (including non-contiguous) positions.
+
+    This is used by blockwise latent KV cache construction, where position
+    indices follow latent patch boundaries (e.g., [0, 4, 8, ...] when
+    `speaker_patch_size=4`). `mx.fast.rope` only supports contiguous indices
+    via scalar offset, so this helper computes rotation directly.
+
+    The implementation uses split-half layout (equivalent to
+    `mx.fast.rope(..., traditional=False)` for contiguous positions).
+    """
     # x: (B, H, T, D), positions: (T,)
     d = int(x.shape[-1])
     half_d = d // 2
@@ -283,6 +293,7 @@ def _apply_rotary_at_positions(x: Any, positions: Any, mx: Any, theta: float = 1
 
 
 def _apply_half_rotary_at_positions(x: Any, positions: Any, mx: Any) -> Any:
+    """Half-head rotary wrapper for `_apply_rotary_at_positions`."""
     # x: (B, H, T, D), rotate only first half of heads.
     h = int(x.shape[1])
     h_half = h // 2
@@ -1132,6 +1143,13 @@ class MlxEchoDiT:
         return x, mask
 
     def _encode_latent(self, prefix_latents: Any) -> tuple[Any, Any]:
+        """Encode latent prefix frames for blockwise generation.
+
+        Mirrors the speaker encoder architecture (same depth, causal masking,
+        and `/6.0` scaling) using latent-specific weights.
+        Upstream reference:
+        https://github.com/jordandare/echo-tts/blob/main/inference_blockwise.py
+        """
         mx = self.mx
         x, mask = self._patch_speaker_latents(prefix_latents, None)
 
@@ -1265,6 +1283,8 @@ class MlxEchoDiT:
         t_speaker = int(kv_speaker[0][0].shape[2]) if kv_speaker is not None else 0
         latent_mask = None
         if t_latent > 0:
+            # Latent visibility is based on absolute frame position:
+            # positions < start_pos are prior/continuation context and visible.
             latent_positions = mx.arange(t_latent, dtype=mx.int32) * int(self.config.speaker_patch_size)
             latent_visible = latent_positions < int(start_pos)
             latent_mask = mx.broadcast_to(mx.reshape(latent_visible, (1, t_latent)), (b, t_latent))

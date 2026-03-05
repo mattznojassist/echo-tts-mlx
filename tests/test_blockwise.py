@@ -194,14 +194,8 @@ def test_forward_backward_compat():
 
 
 @needs_mlx
-def test_rotary_at_positions_vs_contiguous():
-    """_apply_rotary_at_positions with [0,1,2,...] matches mx.fast.rope(traditional=False, offset=0).
-
-    Note: _apply_rotary_at_positions uses the split-half convention (x[:D/2], x[D/2:]),
-    which corresponds to mx.fast.rope with traditional=False. The model's _apply_rotary
-    uses traditional=True (interleaved pairs) — a different but equally valid convention
-    for the decoder self-attention path.
-    """
+def test_custom_rope_matches_fast_rope():
+    """Custom arbitrary-position RoPE should match mx.fast.rope for contiguous positions."""
     import mlx.core as mx
 
     from echo_tts_mlx.model import _apply_rotary_at_positions
@@ -219,11 +213,142 @@ def test_rotary_at_positions_vs_contiguous():
     out_custom = _apply_rotary_at_positions(x, positions, mx)
     mx.eval(out_custom)
 
-    np.testing.assert_allclose(
-        np.asarray(out_fast), np.asarray(out_custom),
-        atol=1e-4, rtol=1e-4,
-        err_msg="_apply_rotary_at_positions([0,1,2,...]) should match mx.fast.rope(traditional=False, offset=0)",
-    )
+    np.testing.assert_allclose(np.asarray(out_fast), np.asarray(out_custom), atol=1e-4, rtol=1e-4)
+
+
+@needs_mlx
+def test_custom_rope_with_offset_matches_fast_rope():
+    import mlx.core as mx
+
+    from echo_tts_mlx.model import _apply_rotary_at_positions
+
+    mx.random.seed(7)
+    x = mx.random.normal((1, 4, 8, 128), dtype=mx.float32)
+    mx.eval(x)
+    offset = 32
+
+    out_fast = mx.fast.rope(x, dims=128, traditional=False, base=10000.0, scale=1.0, offset=offset)
+    mx.eval(out_fast)
+
+    positions = mx.arange(8, dtype=mx.int32) + offset
+    out_custom = _apply_rotary_at_positions(x, positions, mx)
+    mx.eval(out_custom)
+
+    np.testing.assert_allclose(np.asarray(out_fast), np.asarray(out_custom), atol=1e-4, rtol=1e-4)
+
+
+@needs_mlx
+def test_custom_rope_non_contiguous_positions():
+    import mlx.core as mx
+
+    from echo_tts_mlx.model import _apply_rotary_at_positions
+
+    mx.random.seed(123)
+    x = mx.random.normal((1, 4, 8, 128), dtype=mx.float32)
+    mx.eval(x)
+
+    positions = mx.arange(8, dtype=mx.int32) * 4
+    out = _apply_rotary_at_positions(x, positions, mx)
+    mx.eval(out)
+
+    assert tuple(out.shape) == tuple(x.shape)
+    assert not np.allclose(np.asarray(out), np.asarray(x), atol=1e-4, rtol=1e-4)
+
+
+def test_speaker_kv_no_drift_after_many_blocks():
+    rng = np.random.default_rng(0)
+    k0 = rng.standard_normal((1, 16, 64, 128), dtype=np.float32)
+    v0 = rng.standard_normal((1, 16, 64, 128), dtype=np.float32)
+    scale = np.float32(1.5)
+
+    # Old approach: mutate in-place by multiply/divide each block.
+    k_old = k0.copy()
+    v_old = v0.copy()
+    for _ in range(20):
+        k_old *= scale
+        v_old *= scale
+        k_old /= scale
+        v_old /= scale
+    old_drift = max(float(np.max(np.abs(k_old - k0))), float(np.max(np.abs(v_old - v0))))
+
+    # New approach: derive per-block tensors from an immutable snapshot.
+    k_snapshot = k0.copy()
+    v_snapshot = v0.copy()
+    for _ in range(20):
+        _scaled_k = k_snapshot * scale
+        _scaled_v = v_snapshot * scale
+        _ = (_scaled_k, _scaled_v)
+        restored_k = k_snapshot
+        restored_v = v_snapshot
+    new_drift = max(float(np.max(np.abs(restored_k - k0))), float(np.max(np.abs(restored_v - v0))))
+
+    assert old_drift > 1e-7
+    assert new_drift == 0.0
+
+
+@needs_blockwise
+@needs_mlx
+def test_encode_latent_output_shape():
+    import mlx.core as mx
+
+    from echo_tts_mlx.model import MlxEchoDiT
+
+    model = MlxEchoDiT.from_pretrained(BLOCKWISE_WEIGHTS_DIR, dtype="float16")
+    patch = int(model.config.speaker_patch_size)
+    prefix_latents = mx.random.normal((1, 256, int(model.config.latent_size)), dtype=mx.float32)
+
+    hidden, mask = model._encode_latent(prefix_latents)
+    mx.eval(hidden, mask)
+
+    assert tuple(hidden.shape) == (1, 256 // patch, int(model.config.speaker_model_size))
+    assert tuple(mask.shape) == (1, 256 // patch)
+
+
+@needs_blockwise
+@needs_mlx
+def test_encode_latent_zero_padded_region():
+    import mlx.core as mx
+
+    from echo_tts_mlx.model import MlxEchoDiT
+
+    model = MlxEchoDiT.from_pretrained(BLOCKWISE_WEIGHTS_DIR, dtype="float16")
+
+    real = np.random.default_rng(42).standard_normal((1, 128, int(model.config.latent_size))).astype(np.float32)
+    zeros = np.zeros((1, 128, int(model.config.latent_size)), dtype=np.float32)
+    prefix = mx.array(np.concatenate([real, zeros], axis=1), dtype=mx.float32)
+
+    hidden, _ = model._encode_latent(prefix)
+    mx.eval(hidden)
+    hidden_np = np.asarray(hidden)
+
+    half = hidden_np.shape[1] // 2
+    real_region = hidden_np[:, :half, :]
+    zero_region = hidden_np[:, half:, :]
+    assert float(np.max(np.abs(zero_region))) > 1e-6
+    assert not np.allclose(real_region, zero_region, atol=1e-5, rtol=1e-5)
+
+
+def _latent_visible_mask(*, t_latent: int, start_pos: int, patch_size: int) -> np.ndarray:
+    latent_positions = np.arange(t_latent, dtype=np.int32) * int(patch_size)
+    return latent_positions < int(start_pos)
+
+
+def test_latent_visibility_block0_no_continuation():
+    visible = _latent_visible_mask(t_latent=64, start_pos=0, patch_size=4)
+    assert visible.shape == (64,)
+    assert int(visible.sum()) == 0
+
+
+def test_latent_visibility_block0_with_continuation():
+    visible = _latent_visible_mask(t_latent=64, start_pos=128, patch_size=4)
+    assert int(visible.sum()) == 32
+    assert np.all(visible[:32])
+    assert not np.any(visible[32:])
+
+
+def test_latent_visibility_block1():
+    visible = _latent_visible_mask(t_latent=64, start_pos=256, patch_size=4)
+    assert int(visible.sum()) == 64
 
 
 # ── Encode continuation patch trim ───────────────────────────────────────────

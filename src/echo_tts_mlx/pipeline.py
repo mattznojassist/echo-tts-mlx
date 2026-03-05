@@ -670,6 +670,14 @@ class EchoTTS:
         kv_speaker_cond, speaker_k_mask = self.model.get_kv_cache_speaker(speaker_latents, speaker_mask)
         kv_text_full = self._repeat_kv_cache(kv_text_cond, repeats=3)
 
+        def _clone_tensor(x: Any) -> Any:
+            copy_fn = getattr(x, "copy", None)
+            if callable(copy_fn):
+                return copy_fn()
+            return x * 1.0
+
+        kv_speaker_cond_unscaled = [(_clone_tensor(k), _clone_tensor(v)) for k, v in kv_speaker_cond]
+
         text_mask_batch = mx.concatenate(
             [text_k_mask, mx.zeros_like(text_k_mask), text_k_mask],
             axis=0,
@@ -705,22 +713,21 @@ class EchoTTS:
             nonlocal kv_speaker_full
             if speaker_kv_scale is None:
                 return
-            self._scale_kv_cache(
-                kv_speaker_cond,
-                float(speaker_kv_scale),
-                max_layers=speaker_kv_max_layers,
-            )
+            max_layers = len(kv_speaker_cond_unscaled) if speaker_kv_max_layers is None else int(speaker_kv_max_layers)
+            scale = float(speaker_kv_scale)
+            for i, (k_orig, v_orig) in enumerate(kv_speaker_cond_unscaled):
+                if i < max_layers:
+                    kv_speaker_cond[i] = (k_orig * scale, v_orig * scale)
+                else:
+                    kv_speaker_cond[i] = (_clone_tensor(k_orig), _clone_tensor(v_orig))
             kv_speaker_full = self._repeat_kv_cache(kv_speaker_cond, repeats=3)
 
         def _reverse_speaker_scale() -> None:
             nonlocal kv_speaker_full
             if speaker_kv_scale is None:
                 return
-            self._scale_kv_cache(
-                kv_speaker_cond,
-                1.0 / float(speaker_kv_scale),
-                max_layers=speaker_kv_max_layers,
-            )
+            for i, (k_orig, v_orig) in enumerate(kv_speaker_cond_unscaled):
+                kv_speaker_cond[i] = (_clone_tensor(k_orig), _clone_tensor(v_orig))
             kv_speaker_full = self._repeat_kv_cache(kv_speaker_cond, repeats=3)
 
         def _build_latent_kv(full_prefix):

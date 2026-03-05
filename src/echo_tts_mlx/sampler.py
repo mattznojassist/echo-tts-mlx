@@ -118,8 +118,6 @@ def sample_blockwise_euler_cfg(
         raise ValueError("All block sizes must be > 0.")
 
     total_blocks = len(config.block_sizes)
-    total_steps = int(config.num_steps) * total_blocks
-    global_step = 0
     start_pos = int(continuation_length)
     t_schedule = build_timestep_schedule(config.num_steps, init_scale=config.init_scale)
 
@@ -153,9 +151,8 @@ def sample_blockwise_euler_cfg(
 
             if eval_step is not None:
                 eval_step(x_t)
-            global_step += 1
             if on_step is not None:
-                on_step(global_step, total_steps, t, cfg_active)
+                on_step(i + 1, config.num_steps, t, cfg_active)
 
         block_start = start_pos
         block_end = block_start + int(block_size)

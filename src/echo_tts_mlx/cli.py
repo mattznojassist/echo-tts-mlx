@@ -179,7 +179,7 @@ def _run_generate(args: argparse.Namespace) -> int:
 
     progress_bar = None
     progress_callback = None
-    total_steps = steps if block_sizes is None else steps * len(block_sizes)
+    total_steps = steps
     if args.verbose:
         from tqdm import tqdm
 
@@ -187,6 +187,7 @@ def _run_generate(args: argparse.Namespace) -> int:
 
         def _on_step(done: int, total: int, _t: float, _cfg_active: bool) -> None:
             if progress_bar is not None:
+                # Blockwise sampler reports per-block progress (1..num_steps).
                 progress_bar.total = total
                 progress_bar.n = done
                 progress_bar.refresh()

@@ -247,7 +247,43 @@ def test_blockwise_sampler_basic_updates_prefix():
     assert build_calls[0] == 2
     assert starts_seen[:2] == [0, 0]
     assert starts_seen[2:] == [2, 2]
-    assert steps_seen == [1, 2, 3, 4]
+    assert steps_seen == [1, 2, 1, 2]
+
+
+def test_blockwise_on_step_emits_per_block_steps():
+    cfg = BlockwiseSamplerConfig(
+        block_sizes=[2, 2],
+        num_steps=4,
+        truncation_factor=None,
+        cfg_min_t=2.0,
+        cfg_max_t=2.0,
+    )
+    seen: list[tuple[int, int]] = []
+
+    def on_step(done, total, _t, _cfg):
+        seen.append((int(done), int(total)))
+
+    out = sample_blockwise_euler_cfg(
+        prefix_latent=np.zeros((1, 4, 80), dtype=np.float32),
+        continuation_length=0,
+        config=cfg,
+        make_noise=lambda block_size: np.zeros((1, block_size, 80), dtype=np.float32),
+        build_latent_kv=lambda _prefix: ("latent_full", "latent_cond"),
+        predict_velocity=lambda x, _t, _cfg, _start, _kvf, _kvc: np.zeros_like(x),
+        on_step=on_step,
+    )
+
+    assert out.shape == (1, 4, 80)
+    assert seen == [
+        (1, 4),
+        (2, 4),
+        (3, 4),
+        (4, 4),
+        (1, 4),
+        (2, 4),
+        (3, 4),
+        (4, 4),
+    ]
 
 
 def test_blockwise_sampler_reversal_called_once_per_block():

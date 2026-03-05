@@ -1266,15 +1266,17 @@ def _measure_blockwise_once(
         continuation_encode_s += time.perf_counter() - t0
         return out
 
-    def _on_progress(step: int, _total_steps: int, _t: float, _cfg_active: bool) -> None:
-        nonlocal ttfb_diffusion_s
+    current_block_idx = 0
+
+    def _on_progress(step: int, num_steps: int, _t: float, _cfg_active: bool) -> None:
+        nonlocal ttfb_diffusion_s, current_block_idx
         now = time.perf_counter()
-        if step == cfg.num_steps and math.isnan(ttfb_diffusion_s):
-            ttfb_diffusion_s = now - t_origin
-        if step % cfg.num_steps == 0:
-            block_idx = (step // cfg.num_steps) - 1
-            if 0 <= block_idx < len(block_diffusion_starts):
-                block_diffusion_s.append(max(0.0, now - block_diffusion_starts[block_idx]))
+        if step == num_steps:
+            if math.isnan(ttfb_diffusion_s):
+                ttfb_diffusion_s = now - t_origin
+            if current_block_idx < len(block_diffusion_starts):
+                block_diffusion_s.append(max(0.0, now - block_diffusion_starts[current_block_idx]))
+            current_block_idx += 1
 
     def _on_block_complete(block_idx: int, _total_blocks: int, _block_audio: Any) -> None:
         nonlocal ttfb_audio_s, last_block_done
