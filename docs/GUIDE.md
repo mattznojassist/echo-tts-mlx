@@ -202,7 +202,7 @@ echo-tts-mlx generate \
   --output blockwise.wav
 ```
 
-Block sizes are comma-separated latent frame counts. Their sum must be ≤ 640 (30 seconds). Recommended minimum per block: 32 frames (~1.5s).
+Block sizes are comma-separated latent frame counts. Their sum must be ≤ `max_latent_length` (640 / ~30 seconds in current checkpoints). Recommended minimum per block: 32 frames (~1.5s).
 
 ### Audio continuation
 

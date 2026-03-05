@@ -87,7 +87,7 @@ The latent encoder (14 causal transformer blocks, same architecture as the speak
 
 Key properties:
 
-- Block sizes must sum to ≤ 640 latent frames
+- Block sizes must sum to ≤ `max_latent_length` latent frames (640 in current checkpoints)
 - RoPE offset (`start_pos`) accumulates across blocks for positional continuity
 - Latent KV uses dilated RoPE positions (`[0, 4, 8, ...]`) with position-based causal masking
 - Supports audio continuations by prepending existing audio as a latent prefix

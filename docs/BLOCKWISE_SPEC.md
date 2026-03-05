@@ -1,5 +1,6 @@
 # Blockwise Generation — Specification
 
+> **Reviewed for accuracy against implementation on 2026-03-05.**
 > **Upstream reference:** [`inference_blockwise.py`](https://github.com/jordandare/echo-tts/blob/main/inference_blockwise.py)
 > **Blog section:** [Dynamic-Block-wise Diffusion](https://jordandarefsky.com/blog/2025/echo/#dynamic-block-wise-diffusion)
 > **Weights:** Already included in [`jordand/echo-tts-base`](https://huggingface.co/jordand/echo-tts-base) — fully fine-tuned (not LoRA)
@@ -21,12 +22,12 @@ The upstream model was fine-tuned for this capability with a latent-prefix encod
 | **Streaming TTS** | Decode and play each block immediately — S1-DAC is fully causal |
 | **Lower TTFB** | Generate a short first block (e.g., 64 frames ≈ 3s), decode it while generating the rest |
 | **Audio continuations** | Given existing audio, generate a continuation (seconds 10–20 given seconds 0–10) |
-| **Long-form >30s** | Chain blocks up to 640 total latent frames; with continuations, theoretically unbounded |
+| **Long-form up to model max** | Chain blocks up to `max_latent_length` total frames (640 for current checkpoints) |
 
 ### Constraints
 
-- Block sizes must sum to ≤ 640 latent frames (in-distribution with training data).
-- Continuation latent length + block sizes must also sum to ≤ 640.
+- Block sizes must sum to ≤ `config.max_latent_length` latent frames (640 for current checkpoints).
+- Continuation latent length + block sizes must also sum to ≤ `config.max_latent_length`.
 - **Minimum block size:** 4 frames (hard floor, equals `speaker_patch_size`). Recommended minimum: 32 frames (~1.5s) for reasonable audio quality. Blocks < 16 frames (~0.75s) will produce very short segments with likely poor quality.
 - Blockwise quality is less thoroughly tested upstream; smaller CFG scales may work better.
 - The latent-prefix encoder uses `speaker_patch_size=4`, so block sizes and continuation lengths should be divisible by 4 for clean patching (non-divisible lengths will be zero-padded).
@@ -194,18 +195,7 @@ Both the `head_dim` of the main DiT (2048/16 = 128) and the speaker/latent encod
 
 #### Decoder RoPE Offset (`start_pos`)
 
-When generating block `n`, the decoder's self-attention RoPE must be offset to the correct position. Our current `_apply_half_rotary` calls `mx.fast.rope` with `offset=0`. For blockwise, we pass `offset=start_pos`:
-
-```python
-# Current signatures (need modification):
-def _apply_rotary(x, mx)          →  def _apply_rotary(x, mx, offset=0)
-def _apply_half_rotary(x, mx)     →  def _apply_half_rotary(x, mx, offset=0)
-
-# Inside _apply_rotary:
-mx.fast.rope(x, ..., offset=start_pos)  # ✅ mx.fast.rope supports contiguous offset
-```
-
-**Both query AND self-key** in the decoder get the offset (upstream sets `freqs_q = freqs_cis[start_pos : start_pos + seq_len]` and applies to both `xq` and `xk_self`):
+Decoder self-attention RoPE is offset by `start_pos` in blockwise mode:
 
 ```python
 # In _joint_attention, with start_pos:
@@ -213,10 +203,8 @@ q = _apply_half_rotary(q, mx, offset=start_pos)
 k_self = _apply_half_rotary(k_self, mx, offset=start_pos)
 ```
 
-**Signature changes required:**
-1. `_apply_rotary(x, mx, offset=0)` — add offset param, pass to `mx.fast.rope`
-2. `_apply_half_rotary(x, mx, offset=0)` — thread offset through
-3. `_joint_attention(...)` — accept `start_pos: int = 0`, pass to RoPE calls
+This is already implemented in `model.py` by threading `start_pos` through
+`forward()` -> `_joint_attention()` -> `_apply_half_rotary()`.
 
 ### 2.4 New Method: `get_kv_cache_latent`
 
@@ -367,9 +355,9 @@ Algorithm:
 
 1. Pre-compute text KV cache (once)
 2. Pre-compute speaker KV cache (once)
-3. Initialize prefix_latent = zeros(B, sum(block_sizes), 80)
+3. Initialize `prefix_latent = zeros(B, continuation_length + sum(block_sizes), 80)`
 4. If continuation_latent is provided:
-     a. Prepend it to prefix_latent
+     a. Copy it into `prefix_latent[:, :continuation_length, :]`
      b. Set start_pos = continuation_latent.shape[1]
    Else:
      a. start_pos = 0
@@ -394,7 +382,7 @@ Algorithm:
                Else:
                  - Single forward pass with kv_latent_cond, start_pos
           iii. If speaker_kv_scale and t crosses speaker_kv_min_t:
-                 reverse speaker KV scale (÷ speaker_kv_scale)
+                 restore unscaled speaker KV snapshot
           iv.  x_t = x_t + v_pred * (t_next - t)
           v.   mx.eval(x_t)
      e. Store denoised block: prefix_latent[:, start_pos:start_pos+block_size] = x_t
@@ -406,34 +394,30 @@ Algorithm:
 
 #### Speaker KV Scale Lifecycle Across Blocks
 
-When `speaker_kv_scale` is set, the upstream applies a **per-block scale-up / mid-diffusion reversal** pattern:
+When `speaker_kv_scale` is set, the implementation applies a per-block
+scale-up and mid-diffusion restore from an unscaled snapshot:
 
 ```
-Block 0 start: cache × scale      (e.g., ×1.5)
-Block 0 mid:   cache × (1/scale)  (reversal when t crosses speaker_kv_min_t)
-                → cache is back to 1.0×
-
-Block 1 start: cache × scale      (re-applied on the reversed cache → back to 1.5×)
-Block 1 mid:   cache × (1/scale)  (reversal again)
-                → cache is back to 1.0×
-
-Block 2 start: cache × scale      (same pattern repeats)
+At block start: derive scaled KV from unscaled snapshot
+Mid-block:      restore exact unscaled KV snapshot
+Next block:     derive scaled KV again from the same snapshot
 ...
 ```
 
-**⚠️ If `speaker_kv_min_t` is set such that no reversal occurs within a block** (e.g., `speaker_kv_min_t = 0.0`), the scale accumulates: block 0 → 1.5×, block 1 → 2.25×, block 2 → 3.375×. This is almost certainly a bug in the upstream but must be replicated for parity. Consider adding a warning if scale compounds beyond 2× original.
-```
+This avoids cumulative floating-point drift from repeated multiply/divide cycles
+across many blocks.
 
 ### 4.3 Key Differences from Standard Sampling
 
 | Aspect | Standard | Blockwise |
 |---|---|---|
-| Noise shape | `(1, 640, 80)` fixed | `(1, block_size, 80)` per block |
+| Noise shape | `(1, sequence_length, 80)` | `(1, block_size, 80)` per block |
 | Forward passes per step | 3 (CFG) or 1 | Same, plus latent KV in attention |
 | Latent KV cache | None | Re-computed each block from full prefix buffer (incl. zero-padded future) |
 | RoPE offset | Always 0 | `start_pos` accumulates across blocks |
 | Default `cfg_scale_speaker` | 8.0 | 5.0 (upstream recommendation for blockwise) |
 | Per-block re-seeding | N/A | Use single RNG, advance sequentially |
+| `on_step` callback semantics | `step=1..num_steps` | `step=1..num_steps` per block (resets each block) |
 
 ### 4.4 Continuation Support
 
@@ -486,19 +470,23 @@ def generate_blockwise(
     trim_mode: str = "latent",
     return_latents: bool = False,
     on_block_complete: Callable[[int, int, Any], None] | None = None,
+    decode_intermediate_blocks: bool = True,
     progress_callback: Callable[[int, int, float, bool], None] | None = None,
 ) -> Any:
 ```
 
 **Parameters:**
-- `block_sizes`: List of latent frame counts per block. Sum must be ≤ 640.
+- `block_sizes`: List of latent frame counts per block. Sum must be ≤ `config.max_latent_length` (640 default).
 - `continuation_audio`: Existing audio to continue from (will be encoded to latents).
 - `continuation_latents`: Pre-encoded continuation latents (alternative to `continuation_audio`).
-- `on_block_complete(block_idx, total_blocks, block_audio)`: Callback invoked after each block is denoised and decoded — enables streaming playback.
+- `on_block_complete(block_idx, total_blocks, data)`: Callback invoked after each block is denoised.
+  - `data` is decoded block audio when `decode_intermediate_blocks=True` (default)
+  - `data` is raw block latents when `decode_intermediate_blocks=False`
+- `progress_callback(step, num_steps, t, cfg_active)`: receives per-block step progress (`step=1..num_steps` each block).
 
 **Validation:**
-- `sum(block_sizes) <= config.max_latent_length` (640)
-- If continuation provided: `continuation_length + sum(block_sizes) <= 640`
+- `sum(block_sizes) <= config.max_latent_length`
+- If continuation provided: `continuation_length + sum(block_sizes) <= config.max_latent_length`
 - Each block size should be > 0
 - Warn if any block_size is not divisible by `speaker_patch_size` (4)
 
@@ -521,11 +509,9 @@ def encode_continuation(
 ### 5.3 Streaming Callback Pattern
 
 ```python
-def on_block_done(block_idx: int, total: int, block_latents: mx.array):
+def on_block_done(block_idx: int, total: int, block_audio: mx.array):
     """Called after each block is fully denoised."""
-    # Decode just this block's latents to audio
-    block_audio = model.decode_latents(block_latents, trim_latents=False)
-    # Play or write the chunk immediately
+    # Play or write the decoded chunk immediately
     play_audio(block_audio)
 
 model.generate_blockwise(
@@ -535,6 +521,8 @@ model.generate_blockwise(
     on_block_complete=on_block_done,
 )
 ```
+
+`on_block_complete` receives decoded block audio by default (`decode_intermediate_blocks=True`).
 
 ---
 
@@ -567,8 +555,8 @@ echo-tts-mlx generate \
 - When `--blockwise` is absent, standard whole-sequence generation (unchanged).
 - Validates: sum of block sizes ≤ max_latent_length.
 - Validates: each block size ≥ 4 (speaker_patch_size). Warns if < 32.
-- With `--verbose`: shows per-block progress in addition to per-step progress.
-- When `--continuation` is used, print a reminder: `"⚠️  --text must include the full text of the continuation audio, not just the new portion."`
+- With `--verbose`: shows per-block completion and per-step diffusion progress.
+- When `--continuation` is used, prints a reminder that `--text` must include the full continuation transcript.
 
 ### 6.2 Updated `convert` Command
 
@@ -808,8 +796,15 @@ Note the lower `cfg_scale_speaker` (5.0 vs 8.0) — the upstream examples use a 
 8. 🟡 Added upstream parity test `test_e2e_parity_upstream_2block` with MCD < 5.0 dB gate (Section 9.3)
 9. 🟡 Continuation text warning strengthened to bold box + CLI reminder (Sections 4.4, 6.1)
 
+**Review 2 (v1.1 → v1.2, 2026-03-05):** Post-implementation accuracy pass.
+1. ✅ Added implementation review stamp and aligned constraints to `config.max_latent_length` (default 640)
+2. ✅ Updated decoder RoPE section from planned changes to implemented behavior
+3. ✅ Updated speaker KV lifecycle to snapshot-based scale/restore (no cumulative drift)
+4. ✅ Added current `generate_blockwise(..., decode_intermediate_blocks=True)` callback contract
+5. ✅ Documented blockwise `on_step` semantics (`step=1..num_steps` per block)
+
 ---
 
-_Specification version: 1.1_
-_Date: 2026-03-03_
+_Specification version: 1.2_
+_Date: 2026-03-05_
 _Author: Larry 🦞_

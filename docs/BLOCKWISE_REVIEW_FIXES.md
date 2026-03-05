@@ -1,9 +1,9 @@
-# Blockwise Implementation — Review Fix Spec v1.1
+# Blockwise Implementation — Review Fix Spec v1.2
 
 > **Source review:** `logs/BLOCKWISE_BENCHMARKS_REVIEW.md`  
 > **Commit under review:** `b579e6a` (feat: implement blockwise generation benchmarks)  
 > **Author:** Larry 🦞  
-> **Date:** 2026-03-04 (v1.0), 2026-03-04 (v1.1 — post-code-review revision)
+> **Date:** 2026-03-04 (v1.0), 2026-03-04 (v1.1 — post-code-review revision), 2026-03-05 (v1.2 — Batch 3 applied)
 
 ---
 
@@ -20,6 +20,16 @@
 - **Fix 14 (M6):** Verified `--filter` already exists as an argument in CLI — the fix is just adding a help string, not adding the argument.
 - **General:** Reordered batches to reflect actual priority. Added dependency graph between fixes.
 
+## Changelog (v1.1 → v1.2)
+
+- **Batch 3 status:** Fixes 10-15 implemented.
+- **Fix 10 (M1):** `docs/BLOCKWISE_SPEC.md` reviewed and corrected for current implementation details (constraints, callback contract, sampler semantics).
+- **Fix 11 (M3):** `docs/ARCHITECTURE.md` and `docs/GUIDE.md` reviewed; blockwise limit wording aligned with `max_latent_length` (640 default).
+- **Fix 12 (M4):** `README.md` blockwise line verified against current CLI/API behavior (no content correction required).
+- **Fix 13 (M6):** Added explicit `--filter` help text in `benchmarks/run_benchmarks.py` parser.
+- **Fix 14 (M5):** Added synthetic continuation-audio benchmark docstring in `benchmarks/run_benchmarks.py`.
+- **Fix 15 (M2):** Added `## Blockwise Generation` placeholder section to `docs/BENCHMARKS.md`.
+
 ---
 
 ## Overview
@@ -28,14 +38,14 @@ The blockwise benchmark implementation (`b579e6a`) delivered more than scoped �
 
 This spec defines the exact changes required. Items are grouped into three batches. All changes must pass the existing 172-test suite plus new tests added here.
 
-**Key architectural context for the implementer:**
+**Key architectural context for the implementer (current):**
 - Standard sampler `on_step` signature: `(step: int, num_steps: int, t: float, cfg_active: bool)`
-- Blockwise sampler `on_step` currently uses the SAME signature but `step` is global (1 to total_steps)
+- Blockwise sampler `on_step` uses the SAME signature and emits per-block steps (`1..num_steps`, resets each block)
 - Standard `on_step` emits `step` from 1 to `num_steps` (per-run, not global)
 - `pipeline.py` passes `progress_callback` directly as `on_step` to both samplers
 - `cli.py` creates a single `_on_step` callback used for both standard and blockwise
 - RoPE: standard path uses `mx.fast.rope` (via `_apply_half_rotary`); blockwise latent KV uses custom `_apply_half_rotary_at_positions`; main DiT forward path always uses `mx.fast.rope` even in blockwise mode
-- Speaker KV: scaled in-place on `kv_speaker_cond`, then rebuilt into `kv_speaker_full` via `_repeat_kv_cache`
+- Speaker KV: scaled per block from an unscaled snapshot and restored from snapshot (no cumulative scale drift)
 
 ---
 
@@ -752,6 +762,6 @@ Total: 13 new tests across 3 files.
 
 ---
 
-_Spec version: 1.1_  
+_Spec version: 1.2_  
 _Derived from: logs/BLOCKWISE_BENCHMARKS_REVIEW.md (review v1.0)_  
-_Updated after cross-referencing actual implementation in model.py, pipeline.py, sampler.py, run_benchmarks.py_
+_Updated after cross-referencing actual implementation in model.py, pipeline.py, sampler.py, run_benchmarks.py, and Batch 3 docs/polish updates_

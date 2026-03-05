@@ -1110,6 +1110,12 @@ def _median_list(rows: Sequence[Sequence[float]]) -> list[float]:
 
 
 def _make_continuation_audio_for_frames(config: Any, *, frames: int) -> np.ndarray:
+    """Generate synthetic audio (sine-wave reference) for continuation benchmarks.
+
+    This keeps continuation timing stable across runs. Real speech can trigger
+    different DAC encode behavior (content-dependent codebook activation), so
+    production continuation timings may vary slightly from these synthetic runs.
+    """
     if frames <= 0:
         return np.zeros((0,), dtype=np.float32)
     total_samples = int(frames) * int(config.ae_downsample_factor)
@@ -1924,7 +1930,11 @@ def _run_tier3(
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Echo-TTS benchmark runner (Tier 1/2/3)")
     parser.add_argument("--tier", choices=["all", "1", "2", "3"], default="all", help="Benchmark tier to run")
-    parser.add_argument("--filter", default="", help="Case-insensitive benchmark name substring")
+    parser.add_argument(
+        "--filter",
+        default="",
+        help="Run only benchmarks whose name contains this substring (e.g., 'blockwise', 'tier1', 'continuation')",
+    )
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT, help="Output JSON path")
     parser.add_argument("--weights", type=Path, default=Path("weights/converted"), help="Converted weights directory")
     parser.add_argument(

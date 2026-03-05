@@ -64,6 +64,17 @@ Median latencies.
 
 All Tier 3 quality gates passed.
 
+## Blockwise Generation
+
+> Benchmarks pending refresh after post-review blockwise fixes.
+
+| Config | Wall Time (s) | TTFB Diffusion (s) | TTFB Audio (s) | Overhead vs Standard |
+|---|---|---|---|---|
+| Standard 640 frames | - | - | - | 1.0x |
+| Blockwise [128, 512] | - | - | - | - |
+| Blockwise [64, 256, 320] | - | - | - | - |
+| Blockwise [64, 128, 128, 320] | - | - | - | - |
+
 ## Mode Guidance
 
 | Mode | Recommended Use |
