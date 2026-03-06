@@ -4,7 +4,7 @@ Current benchmark summary for Echo-TTS MLX on Mac mini (M4, 16GB).
 
 ## Environment
 
-- Date: March 2, 2026
+- Date: March 6, 2026
 - Platform: macOS 15.7.3, Apple M4, 16GB unified memory
 - Python: 3.14.2
 - MLX: 0.31.0
@@ -12,8 +12,8 @@ Current benchmark summary for Echo-TTS MLX on Mac mini (M4, 16GB).
 
 ## Validation Snapshot
 
-- Test suite: 159 passed, 0 failed
-- Coverage: 85% (2,955 lines, 436 uncovered)
+- Test suite: 222 passed, 0 failed
+- Coverage: 88% (2,450 statements, 290 uncovered)
 
 ## Tier 1: Component Microbenchmarks
 
@@ -32,6 +32,9 @@ Median latencies.
 | pca_decode | 0.4ms | 0.4ms | 0.3ms | 0.3ms |
 | dac_encode | 752.0ms | 725.6ms | 727.6ms | 722.5ms |
 | dac_decode | 1,665ms | 1,680ms | 1,656ms | 1,677ms |
+| latent_encode | 35.9ms | — | — | — |
+| kv_cache_latent | 50.3ms | — | — | — |
+| dit_forward (CFG blockwise) | 517.9ms | — | — | — |
 
 ## Tier 2: Diffusion Scaling
 
@@ -66,14 +69,73 @@ All Tier 3 quality gates passed.
 
 ## Blockwise Generation
 
-> Benchmarks pending refresh after post-review blockwise fixes.
+All blockwise benchmarks run on f16 with 32 steps and 10s speaker reference unless noted. Blockwise weights required (`--include-blockwise` during conversion).
 
-| Config | Wall Time (s) | TTFB Diffusion (s) | TTFB Audio (s) | Overhead vs Standard |
+### Tier 1: Blockwise Component Microbenchmarks
+
+| Component | Median (ms) |
+|---|---|
+| Latent Encode | 35.9 |
+| KV Cache (latent) | 50.3 |
+| DiT Forward (CFG blockwise, 2×) | 517.9 |
+
+Blockwise CFG forward is 34.9% faster than standard CFG (517.9ms vs 794.8ms) — blockwise runs 2 concurrent passes instead of 3.
+
+### Tier 2: Blockwise vs Standard (320 frames)
+
+| Config | Wall Time (s) | Overhead | TTFB Audio (s) | TTFB Speedup |
 |---|---|---|---|---|
-| Standard 640 frames | - | - | - | 1.0x |
-| Blockwise [128, 512] | - | - | - | - |
-| Blockwise [64, 256, 320] | - | - | - | - |
-| Blockwise [64, 128, 128, 320] | - | - | - | - |
+| Standard (baseline) | 31.7 | 1.0× | 31.7 (full) | — |
+| 1 block [320] | 32.8 | 1.04× | 30.0 | 1.05× |
+| 2 blocks [160, 160] | 36.6 | 1.15× | 18.2 | 1.74× |
+| 3 blocks [128, 96, 96] | 39.7 | 1.25× | 15.3 | 2.07× |
+| 4 blocks [80, 80, 80, 80] | 44.4 | 1.40× | 12.4 | 2.56× |
+
+### Tier 2: TTFB vs First Block Size (2 blocks, 320 frames)
+
+| First Block | TTFB Audio (s) | Approx First Audio |
+|---|---|---|
+| 32 frames | 10.8 | ~1.5s |
+| 64 frames | 11.6 | ~3.0s |
+| 128 frames | 15.1 | ~6.0s |
+| 160 frames | 18.8 | ~7.5s |
+| 256 frames | 24.6 | ~12.0s |
+
+### Tier 2: Block Count Scaling (320 frames)
+
+| Blocks | Wall Time (s) | TTFB Audio (s) |
+|---|---|---|
+| 1 | 31.8 | 29.2 |
+| 2 | 36.6 | 18.2 |
+| 3 | 41.9 | 15.5 |
+| 4 | 44.9 | 13.0 |
+| 5 | 47.9 | 11.2 |
+
+Wall scaling exponent: 0.26 (sub-linear — overhead grows slower than block count).
+
+### Tier 2: Continuation
+
+| Config | Continuation | Wall Time (s) | Cont. Encode (s) | TTFB Audio (s) |
+|---|---|---|---|---|
+| No continuation | 0 frames | 36.7 | 0.0 | 18.2 |
+| Short continuation | 64 frames | 33.0 | 2.3 | 17.7 |
+| Medium continuation | 256 frames | 60.3 | — | — |
+
+### Tier 2: Standard Regression
+
+Loading blockwise weights does NOT regress standard generation: 32.4s (pruned) vs 32.4s (blockwise weights). Regression: −0.3% (within 5% gate). ✅
+
+### Tier 3: Cross-Implementation (Blockwise)
+
+| Case | Description | Wall Time (s) | RTF | Status |
+|---|---|---|---|---|
+| case_a_bw | Short, 1 block [100] | 25.5 | 0.036 | ✅ PASS |
+| case_b_bw | Medium, 2 blocks [76, 76] | 24.3 | 0.272 | ✅ PASS |
+| case_c_bw | Long, 3 blocks [128, 128, 44] | 41.5 | 0.336 | ✅ PASS |
+| case_d_bw | Max, 4 blocks [160×4] | 84.6 | 0.219 | ✅ PASS |
+| case_d_bw_stream | Max, streaming [64, 192×3] | 93.3 | 0.203 | ✅ PASS |
+
+All blockwise cases pass quality gates (determinism, non-silence, duration).
 
 ## Mode Guidance
 
