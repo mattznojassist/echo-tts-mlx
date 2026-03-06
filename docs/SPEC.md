@@ -43,7 +43,7 @@ RTF = generation_time / audio_duration. Below 1.0 means faster than real-time. T
 | Component | License |
 |-----------|---------|
 | Code (this port) | MIT |
-| Upstream code (`autoencoder.py`) | Apache-2.0 |
+| Upstream code (`autoencoder.py`, `_dac_core.py`) | Apache-2.0 |
 | Model weights (`echo-tts-base`) | CC-BY-NC-SA-4.0 |
 | Fish S1-DAC weights | CC-BY-NC-SA-4.0 |
 | **Generated audio output** | **CC-BY-NC-SA-4.0** (inherited from S1-DAC) |

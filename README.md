@@ -101,7 +101,8 @@ model.save_audio(audio, "output.wav")
 
 | Preset | Steps | Speed | Use Case |
 |---|---|---|---|
-| **fast** | 8 | Fastest | Experimental |
+| **draft** | 4 | Fastest | Rapid prototyping, testing pipeline |
+| **fast** | 8 | Fast | Experimental |
 | **balanced** | 16 | Balanced | OK quality |
 | **quality** | 32 | Slower | Good quality |
 | **ultra** | 40 | Slowest | Maximum quality |
@@ -129,7 +130,7 @@ model.save_audio(audio, "output.wav")
 
 **Code:** MIT (except where noted)
 
-**`autoencoder.py`:** Apache 2.0 (derived from upstream Echo-TTS)
+**`autoencoder.py` and `_dac_core.py`:** Apache 2.0 (derived from upstream Echo-TTS)
 
 **Model weights and generated audio:** CC-BY-NC-SA-4.0 (inherited from [Echo-TTS](https://huggingface.co/jordand/echo-tts-base) and [Fish Speech S1-DAC](https://github.com/fishaudio/fish-speech))
 
