@@ -17,6 +17,7 @@ import numpy as np
 SCHEMA_VERSION = 1
 LJ_SPEECH_URL = "https://keithito.com/LJ-Speech-Dataset/LJ001-0001.wav"
 LJ_SPEECH_FILENAME = "LJ001-0001.wav"
+BUNDLED_REFERENCE = Path(__file__).resolve().parent.parent / "tests" / "fixtures" / "reference_audio.wav"
 
 
 @dataclass(frozen=True)
@@ -200,6 +201,19 @@ def get_reference_audio(
         meta["reference_source"] = "forced"
         return make_synthetic_reference_audio(sample_rate=sample_rate, duration_s=10.0), meta
 
+    # 1. Prefer bundled reference audio (no network required)
+    if BUNDLED_REFERENCE.exists():
+        try:
+            audio = _load_audio_file(BUNDLED_REFERENCE, sample_rate=sample_rate)
+            meta["reference"] = "bundled"
+            meta["reference_source"] = str(BUNDLED_REFERENCE)
+            meta["reference_sha256"] = _sha256(BUNDLED_REFERENCE)
+            return audio, meta
+        except Exception as exc:
+            meta["bundled_error"] = f"{type(exc).__name__}: {exc}"
+            # Fall through to download/synthetic
+
+    # 2. Try cached or downloaded LJ Speech
     if not wav_path.exists():
         try:
             _download_to_path(url=LJ_SPEECH_URL, destination=wav_path, timeout_s=timeout_s)

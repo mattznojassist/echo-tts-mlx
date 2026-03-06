@@ -1936,7 +1936,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run only benchmarks whose name contains this substring (e.g., 'blockwise', 'tier1', 'continuation')",
     )
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT, help="Output JSON path")
-    parser.add_argument("--weights", type=Path, default=Path("weights/converted"), help="Converted weights directory")
+    parser.add_argument("--weights", type=Path, default=None, help="Converted weights directory (auto-detects blockwise if available)")
     parser.add_argument(
         "--weights-standard",
         type=Path,
@@ -2002,7 +2002,24 @@ def run(argv: Sequence[str] | None = None) -> dict[str, Any]:
     if args.warmup < 0:
         raise ValueError("--warmup must be >= 0")
 
-    runtime = _load_runtime(weights_dir=args.weights, dtype=args.dtype, quantize=args.quantize)
+    # Auto-detect weights directory: prefer blockwise (full capability), fall back to standard
+    weights_dir = args.weights
+    if weights_dir is None:
+        blockwise_candidate = Path("weights/converted-blockwise")
+        standard_candidate = Path("weights/converted")
+        if blockwise_candidate.exists():
+            weights_dir = blockwise_candidate
+            print(f"Auto-detected blockwise weights: {blockwise_candidate}")
+        elif standard_candidate.exists():
+            weights_dir = standard_candidate
+            print(f"Auto-detected standard weights: {standard_candidate}")
+        else:
+            raise FileNotFoundError(
+                "No weights directory found. Expected weights/converted-blockwise or weights/converted. "
+                "Use --weights to specify a custom path."
+            )
+
+    runtime = _load_runtime(weights_dir=weights_dir, dtype=args.dtype, quantize=args.quantize)
 
     report: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,

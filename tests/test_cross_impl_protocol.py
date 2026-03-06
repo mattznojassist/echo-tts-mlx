@@ -50,6 +50,9 @@ def test_synthetic_reference_audio_is_deterministic() -> None:
 
 def test_get_reference_audio_falls_back_to_synthetic_when_download_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import urllib.request
+    from benchmarks import cross_impl_protocol
+
+    monkeypatch.setattr(cross_impl_protocol, "BUNDLED_REFERENCE", tmp_path / "missing.wav")
 
     def _raise(*_args, **_kwargs):
         raise RuntimeError("network offline")
