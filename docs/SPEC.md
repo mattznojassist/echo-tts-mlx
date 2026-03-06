@@ -12,8 +12,8 @@ Echo-TTS is a diffusion-based multi-speaker text-to-speech model. It generates 4
 
 ### Scope
 
-- **v1:** Inference-only port — generate speech from text + speaker reference on Apple Silicon.
-- **v2 (future):** Streaming/chunked generation (blockwise sampling), fine-tuning support.
+- **v1:** Inference-only port — generate speech from text + speaker reference on Apple Silicon. Includes blockwise/chunked generation, quantization (8-bit, mxfp4, mixed), quality presets, and audio continuations.
+- **Future:** Fine-tuning support, audio streaming integration.
 - **Non-goals:** Training, CUDA support, PyTorch runtime dependency at inference time.
 
 ### Key Constants
